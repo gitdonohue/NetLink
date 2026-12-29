@@ -178,6 +178,36 @@ public class RegressionTests
     }
 
     [Fact]
+    public async Task WebSocketClient_InvalidGuid_DoesNotRemainConnectedOrHangQueries()
+    {
+        int port = PortPicker.GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://localhost:{port}/");
+        listener.Start();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+
+        var serverTask = Task.Run(async () =>
+        {
+            var context = await listener.GetContextAsync();
+            var webSocketContext = await context.AcceptWebSocketAsync(null);
+            await webSocketContext.WebSocket.SendAsync(
+                new byte[] { 1, 2, 3 }, WebSocketMessageType.Binary, true, cts.Token);
+            return webSocketContext.WebSocket;
+        });
+
+        using INetLink client = new NetLinkWebsocket("localhost", port, NetLinkWebsocket.EncodingType.Binary);
+        var clientTask = client.ConnectAndProcess(cts.Token);
+        using var serverSocket = await serverTask.WithTimeout(TimeSpan.FromSeconds(5), "raw WebSocket handshake");
+        await clientTask.WithTimeout(TimeSpan.FromSeconds(5), "client processing after invalid GUID");
+
+        Assert.False(client.IsConnected);
+        var response = await client.SendQuery(client.CreateQuery("no-receiver"), CancellationToken.None)
+            .WithTimeout(TimeSpan.FromSeconds(2), "query after invalid GUID");
+        Assert.False(response.IsValid);
+        Assert.Equal("Not connected", response.GetResponse());
+    }
+
+    [Fact]
     public async Task QueryHandlerException_ReturnsInvalidResponseInsteadOfHanging()
     {
         await using var pair = await LinkPairHarness.StartAsync(TransportKind.Socket, new LinkOptions

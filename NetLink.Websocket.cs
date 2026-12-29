@@ -97,8 +97,7 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
 
             if (ct.IsCancellationRequested)
             {
-                clientWebSocket.Dispose();
-                websocket = null;
+                Dispose();
                 Trace("connection attempt cancelled.");
                 return;
             }
@@ -117,13 +116,20 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
             else
             {
                 Trace("connection attempt failed, invalid data received from server.");
+                Dispose();
                 return;
             }
         }
         catch (OperationCanceledException)
         {
+            Dispose();
             Trace("connection attempt cancelled.");
             return;
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
         
         Trace("connected.");

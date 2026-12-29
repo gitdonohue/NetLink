@@ -1,6 +1,6 @@
 # NetLink
 
-NetLink Client-Server Helper Library for .Net/C#.
+NetLink Client-Server Helper Library for .Net/C# (.NET 10).
 
 ## Description
 

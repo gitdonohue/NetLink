@@ -26,7 +26,7 @@ internal static class TestCertificate
 
         // Round-trip through PKCS#12 so the returned certificate owns a usable private key.
         byte[] pfx = ephemeral.Export(X509ContentType.Pfx);
-        return new X509Certificate2(pfx, (string?)null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+        return X509CertificateLoader.LoadPkcs12(pfx, password: null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
     }
 
     /// <summary>
@@ -46,6 +46,6 @@ internal static class TestCertificate
             DateTimeOffset.UtcNow.AddDays(30));
 
         byte[] pfx = ephemeral.Export(X509ContentType.Pfx);
-        return new X509Certificate2(pfx, (string?)null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+        return X509CertificateLoader.LoadPkcs12(pfx, password: null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
     }
 }

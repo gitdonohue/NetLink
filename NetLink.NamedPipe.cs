@@ -104,10 +104,12 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
 
             Trace("Client Connected to primary pipe.");
 
-            int c = await primaryPipeClient.ReadAsync(guid_buffer, ct);
-            if (c != 16)
+            int c = 0;
+            while (c < guid_buffer.Length)
             {
-                throw new InvalidDataException("The pipe did not send a valid guid");
+                int read = await primaryPipeClient.ReadAsync(guid_buffer.AsMemory(c, guid_buffer.Length - c), ct);
+                if (read == 0) throw new EndOfStreamException("The pipe disconnected while sending the link guid");
+                c += read;
             }
 
             primaryPipeClient.Close();

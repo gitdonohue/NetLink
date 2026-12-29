@@ -140,6 +140,147 @@ public class RegressionTests
     }
 
     [Fact]
+    public async Task SocketClient_FragmentedGuid_CompletesHandshake()
+    {
+        int port = PortPicker.GetFreePort();
+        using var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        Guid linkGuid = Guid.NewGuid();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+
+        var serverTask = Task.Run(async () =>
+        {
+            var raw = await listener.AcceptTcpClientAsync(cts.Token);
+            var stream = raw.GetStream();
+            byte[] guid = linkGuid.ToByteArray();
+            await stream.WriteAsync(guid.AsMemory(0, 3), cts.Token);
+            await stream.FlushAsync(cts.Token);
+            await Task.Delay(50, cts.Token);
+            await stream.WriteAsync(guid.AsMemory(3, 5), cts.Token);
+            await stream.FlushAsync(cts.Token);
+            await Task.Delay(50, cts.Token);
+            await stream.WriteAsync(guid.AsMemory(8, 8), cts.Token);
+            await stream.FlushAsync(cts.Token);
+            return raw;
+        });
+
+        using INetLink client = new NetLinkSocket("127.0.0.1", port);
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnected += (_, _) => connected.TrySetResult();
+        var clientTask = client.ConnectAndProcess(cts.Token);
+
+        try
+        {
+            using var rawServer = await serverTask.WithTimeout(TimeSpan.FromSeconds(5), "fragmented TCP handshake");
+            await connected.Task.WithTimeout(TimeSpan.FromSeconds(5), "TCP OnConnected event");
+            Assert.Equal(linkGuid, client.Id);
+        }
+        finally
+        {
+            cts.Cancel();
+            client.Dispose();
+            listener.Stop();
+            try { await clientTask.WithTimeout(TimeSpan.FromSeconds(2), "TCP client cleanup"); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task NamedPipeClient_FragmentedGuid_CompletesHandshake()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string pipeName = $"NetLinkTests_{Guid.NewGuid():N}";
+        Guid linkGuid = Guid.NewGuid();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var primary = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var serverOut = new NamedPipeServerStream($"{pipeName}:{linkGuid}:MOSI", PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var serverIn = new NamedPipeServerStream($"{pipeName}:{linkGuid}:MISO", PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+
+        var serverTask = Task.Run(async () =>
+        {
+            await primary.WaitForConnectionAsync(cts.Token);
+            byte[] guid = linkGuid.ToByteArray();
+            await primary.WriteAsync(guid.AsMemory(0, 5), cts.Token);
+            await primary.FlushAsync(cts.Token);
+            await Task.Delay(50, cts.Token);
+            await primary.WriteAsync(guid.AsMemory(5, 11), cts.Token);
+            await primary.FlushAsync(cts.Token);
+            await serverOut.WaitForConnectionAsync(cts.Token);
+            await serverIn.WaitForConnectionAsync(cts.Token);
+        });
+
+        using INetLink client = new NetLinkNamedPipe(".", pipeName);
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnected += (_, _) => connected.TrySetResult();
+        var clientTask = client.ConnectAndProcess(cts.Token);
+
+        try
+        {
+            await serverTask.WithTimeout(TimeSpan.FromSeconds(5), "fragmented named-pipe handshake");
+            await connected.Task.WithTimeout(TimeSpan.FromSeconds(5), "named-pipe OnConnected event");
+            Assert.Equal(linkGuid, client.Id);
+        }
+        finally
+        {
+            cts.Cancel();
+            client.Dispose();
+            try { await clientTask.WithTimeout(TimeSpan.FromSeconds(2), "named-pipe client cleanup"); } catch { }
+        }
+    }
+
+    [Theory]
+    [InlineData(NetLinkWebsocket.EncodingType.Binary)]
+    [InlineData(NetLinkWebsocket.EncodingType.Text)]
+    public async Task WebSocketClient_FragmentedGuid_CompletesHandshake(NetLinkWebsocket.EncodingType encoding)
+    {
+        int port = PortPicker.GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://localhost:{port}/");
+        listener.Start();
+        Guid linkGuid = Guid.NewGuid();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        byte[] guid = encoding == NetLinkWebsocket.EncodingType.Binary
+            ? linkGuid.ToByteArray()
+            : Encoding.UTF8.GetBytes(linkGuid.ToString());
+        WebSocketMessageType messageType = encoding == NetLinkWebsocket.EncodingType.Binary
+            ? WebSocketMessageType.Binary
+            : WebSocketMessageType.Text;
+
+        var serverTask = Task.Run(async () =>
+        {
+            var context = await listener.GetContextAsync();
+            var webSocketContext = await context.AcceptWebSocketAsync(null);
+            var socket = webSocketContext.WebSocket;
+            await socket.SendAsync(new ArraySegment<byte>(guid, 0, 5), messageType, false, cts.Token);
+            await Task.Delay(50, cts.Token);
+            await socket.SendAsync(new ArraySegment<byte>(guid, 5, guid.Length - 5), messageType, true, cts.Token);
+            return socket;
+        });
+
+        using INetLink client = new NetLinkWebsocket("localhost", port, encoding);
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnected += (_, _) => connected.TrySetResult();
+        var clientTask = client.ConnectAndProcess(cts.Token);
+
+        try
+        {
+            using var serverSocket = await serverTask.WithTimeout(TimeSpan.FromSeconds(5), "fragmented WebSocket handshake");
+            await connected.Task.WithTimeout(TimeSpan.FromSeconds(5), "WebSocket OnConnected event");
+            Assert.Equal(linkGuid, client.Id);
+        }
+        finally
+        {
+            cts.Cancel();
+            client.Dispose();
+            listener.Stop();
+            try { await clientTask.WithTimeout(TimeSpan.FromSeconds(2), "WebSocket client cleanup"); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task SocketServer_CancellationStopsListening()
     {
         int port = PortPicker.GetFreePort();

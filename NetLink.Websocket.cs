@@ -102,16 +102,28 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
                 return;
             }
 
-            // First 16 bytes received from the server are the link guid
+            // The first complete message received from the server is the link guid.
             var receiveBuffer = new byte[512];
-            WebSocketReceiveResult result = await clientWebSocket.ReceiveAsync(receiveBuffer, ct);
-            if (result.MessageType == WebSocketMessageType.Binary && result.Count == 16)
+            using var guidStream = new MemoryStream();
+            WebSocketReceiveResult result;
+            do
             {
-                LinkGuid = new Guid(new ArraySegment<byte>(receiveBuffer, 0, 16));
+                result = await clientWebSocket.ReceiveAsync(receiveBuffer, ct);
+                if (guidStream.Length + result.Count > receiveBuffer.Length)
+                {
+                    throw new InvalidDataException("The server sent an oversized link guid");
+                }
+                guidStream.Write(receiveBuffer, 0, result.Count);
+            } while (!result.EndOfMessage);
+
+            int guidLength = (int)guidStream.Length;
+            if (result.MessageType == WebSocketMessageType.Binary && guidLength == 16)
+            {
+                LinkGuid = new Guid(new ArraySegment<byte>(guidStream.GetBuffer(), 0, 16));
             }
-            else if (result.MessageType == WebSocketMessageType.Text && result.Count > 0)
+            else if (result.MessageType == WebSocketMessageType.Text && guidLength > 0)
             {
-                LinkGuid = new Guid(System.Text.Encoding.UTF8.GetString(new ArraySegment<byte>(receiveBuffer, 0, result.Count)));
+                LinkGuid = new Guid(System.Text.Encoding.UTF8.GetString(guidStream.GetBuffer(), 0, guidLength));
             }
             else
             {

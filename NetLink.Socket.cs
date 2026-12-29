@@ -100,9 +100,13 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
             }
 
             Trace($"Server sending session GUID...");
-            int rCount = await clientSocket.ReceiveAsync(guid_buffer, SocketFlags.None, ct);
-
-            if (rCount != 16) throw new InvalidDataException("The server did not send a valid guid");
+            int rCount = 0;
+            while (rCount < guid_buffer.Length)
+            {
+                int read = await clientSocket.ReceiveAsync(guid_buffer.AsMemory(rCount, guid_buffer.Length - rCount), SocketFlags.None, ct);
+                if (read == 0) throw new EndOfStreamException("The server disconnected while sending the link guid");
+                rCount += read;
+            }
 
             var linkGuid = new Guid(guid_buffer);
             LinkGuid = linkGuid;

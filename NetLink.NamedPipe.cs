@@ -271,7 +271,7 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
         }
 
         int len = BitConverter.ToInt32(buffer, 0);
-        if (len <= 0) throw new IOException($"Invalid packet length: {len}");
+        if (len <= 0 || len > MaxIncomingMessageSize) throw new IOException($"Invalid packet length: {len}");
         //Trace($"{Role} Packet receiving ({len})...");
         buffer = new byte[len];
         int offset = 0;

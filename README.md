@@ -21,6 +21,8 @@ This can be used for simple IPC, or to manage remote connections.
 - link-level Encryption and/or Validation (using X509 Certificates)
 - Clients in C#, C++, Python and Javascript
 
+Incoming serialized and decompressed messages are limited to 64 MiB by default. Applications that need to exchange larger legacy messages can increase `NetMessage.MaxMessageSize` before creating their links.
+
 ## Nuget
 
 The nuget package can be found at: https://www.nuget.org/packages/NetLink

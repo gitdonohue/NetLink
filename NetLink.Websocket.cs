@@ -178,6 +178,11 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
                         messageType = result.MessageType;
                         if (result.Count > 0)
                         {
+                            if (messageStream.Length + result.Count > MaxIncomingMessageSize)
+                            {
+                                Trace($"WebSocket message exceeded the {MaxIncomingMessageSize} byte limit.");
+                                return;
+                            }
                             messageStream.Write(receiveBuffer, 0, result.Count);
                         }
                         if (result.EndOfMessage)

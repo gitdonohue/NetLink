@@ -102,4 +102,8 @@ public sealed partial class NetMessage
     public NetMessage AddHeader(string key, string value) { this.Headers[key] = value; return this; }
 
     public static int MaxToStringLen { get; set; } = 512;
+
+    // Maximum size of an incoming serialized or decompressed message. Increase before
+    // creating links when interoperability with peers sending larger messages is required.
+    public static int MaxMessageSize { get; set; } = 64 * 1024 * 1024;
 }

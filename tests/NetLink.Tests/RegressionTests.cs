@@ -158,6 +158,33 @@ public class RegressionTests
     }
 
     [Fact]
+    public async Task SocketServer_OversizedFrame_RemovesLinkAndRaisesTerminated()
+    {
+        var endpoint = TransportEndpoint.Allocate(TransportKind.Socket);
+        await using var server = TransportServer.Start(endpoint, new LinkOptions());
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var raw = new TcpClient();
+        await raw.ConnectAsync(endpoint.Host, endpoint.Port, cts.Token);
+        var stream = raw.GetStream();
+
+        byte[] guidBuffer = new byte[16];
+        int read = 0;
+        while (read < guidBuffer.Length)
+        {
+            int n = await stream.ReadAsync(guidBuffer.AsMemory(read, guidBuffer.Length - read), cts.Token);
+            Assert.True(n > 0);
+            read += n;
+        }
+        var link = await server.WaitForLinkAsync(TimeSpan.FromSeconds(5));
+
+        await stream.WriteAsync(BitConverter.GetBytes(int.MaxValue), cts.Token);
+        await stream.FlushAsync(cts.Token);
+
+        await server.WaitForTerminationAsync(link, TimeSpan.FromSeconds(5));
+        Assert.DoesNotContain(link, server.Server.GetLinks());
+    }
+
+    [Fact]
     public async Task WebSocketServer_MalformedMessage_RemovesLinkAndRaisesTerminated()
     {
         var endpoint = TransportEndpoint.Allocate(TransportKind.WebSocketBinary);
@@ -174,6 +201,26 @@ public class RegressionTests
         await raw.SendAsync(new byte[] { 1, 0xDE, 0xAD, 0xBE }, WebSocketMessageType.Binary, true, cts.Token);
 
         await server.WaitForTerminationAsync(link, TimeSpan.FromSeconds(2));
+        Assert.DoesNotContain(link, server.Server.GetLinks());
+    }
+
+    [Fact]
+    public async Task WebSocketServer_OversizedMessage_RemovesLinkAndRaisesTerminated()
+    {
+        var endpoint = TransportEndpoint.Allocate(TransportKind.WebSocketBinary);
+        await using var server = TransportServer.Start(endpoint, new LinkOptions());
+        server.Server.LinkEstablished += link => ((NetLinkWebsocket)link).MaxIncomingMessageSize = 1024;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var raw = new ClientWebSocket();
+
+        await raw.ConnectAsync(new Uri($"ws://{endpoint.Host}:{endpoint.Port}/"), cts.Token);
+        var guidBuffer = new byte[64];
+        await raw.ReceiveAsync(new ArraySegment<byte>(guidBuffer), cts.Token);
+        var link = await server.WaitForLinkAsync(TimeSpan.FromSeconds(5));
+
+        await raw.SendAsync(new byte[2048], WebSocketMessageType.Binary, true, cts.Token);
+
+        await server.WaitForTerminationAsync(link, TimeSpan.FromSeconds(5));
         Assert.DoesNotContain(link, server.Server.GetLinks());
     }
 
@@ -421,8 +468,10 @@ public class RegressionTests
         Assert.DoesNotContain(link, server.Server.GetLinks());
     }
 
-    [Fact]
-    public async Task NamedPipeClient_ZeroLengthFrame_RaisesDisconnectedWithoutFaulting()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(int.MaxValue)]
+    public async Task NamedPipeClient_InvalidFrameLength_RaisesDisconnectedWithoutFaulting(int frameLength)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -442,7 +491,7 @@ public class RegressionTests
             await primary.WriteAsync(linkGuid.ToByteArray(), cts.Token);
             await serverOut.WaitForConnectionAsync(cts.Token);
             await serverIn.WaitForConnectionAsync(cts.Token);
-            await serverOut.WriteAsync(BitConverter.GetBytes(0), cts.Token);
+            await serverOut.WriteAsync(BitConverter.GetBytes(frameLength), cts.Token);
             await serverOut.FlushAsync(cts.Token);
         });
 
@@ -452,7 +501,7 @@ public class RegressionTests
 
         var clientTask = client.ConnectAndProcess(cts.Token);
         await serverTask.WithTimeout(TimeSpan.FromSeconds(5), "raw named-pipe server handshake");
-        await clientTask.WithTimeout(TimeSpan.FromSeconds(5), "client processing after zero-length frame");
+        await clientTask.WithTimeout(TimeSpan.FromSeconds(5), "client processing after invalid frame length");
         await disconnected.Task.WithTimeout(TimeSpan.FromSeconds(5), "client OnDisconnected event");
     }
 

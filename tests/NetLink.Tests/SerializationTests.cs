@@ -282,6 +282,53 @@ public class SerializationTests
     }
 
     [Fact]
+    public void Binary_Deserialize_RejectsOversizedNestedDataLength()
+    {
+        using var receiver = NewLink(Guid.NewGuid());
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write7BitEncodedInt(0);
+            writer.Write7BitEncodedInt(int.MaxValue);
+        }
+
+        byte[] malformed = new byte[] { 0 }.Concat(stream.ToArray()).ToArray();
+        Assert.Throws<InvalidDataException>(() =>
+            NetMessage.InternalDeSerializeBinary(new ArraySegment<byte>(malformed), receiver));
+    }
+
+    [Fact]
+    public void Binary_Deserialize_EnforcesDecompressedMessageLimit()
+    {
+        using var sender = NewLink(Guid.NewGuid());
+        using var receiver = NewLink(Guid.NewGuid());
+        receiver.MaxIncomingMessageSize = 1024;
+        var message = ((INetLink)sender).CreateCommand("compression-bomb");
+        message.Data = TestData.Compressible(4096);
+
+        byte[] bytes = Serialize(sender, message);
+        Assert.True(bytes.Length < receiver.MaxIncomingMessageSize);
+        Assert.Throws<InvalidDataException>(() => Deserialize(receiver, bytes));
+    }
+
+    [Fact]
+    public void Binary_Deserialize_RejectsOversizedAesPlaintextLength()
+    {
+        using var sender = NewLink(Guid.NewGuid());
+        using var receiver = NewLink(Guid.NewGuid());
+        var key = Utilities.GenerateAesKey();
+        sender.AesKey = key;
+        receiver.AesKey = (byte[])key.Clone();
+        receiver.MaxIncomingMessageSize = 1024;
+        var message = ((INetLink)sender).CreateCommand("aes-length");
+
+        byte[] bytes = Serialize(sender, message);
+        BitConverter.GetBytes(receiver.MaxIncomingMessageSize + 1).CopyTo(bytes, 17);
+
+        Assert.Throws<InvalidDataException>(() => Deserialize(receiver, bytes));
+    }
+
+    [Fact]
     public void Binary_Deserialize_EmptyData_ThrowsArgumentException()
     {
         using var receiver = NewLink(Guid.NewGuid());

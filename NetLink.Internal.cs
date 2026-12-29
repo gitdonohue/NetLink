@@ -154,7 +154,7 @@ public sealed partial class NetMessage
         return memoryStream.ToArray();
     }
 
-    private static NetMessage DeSerializeBinaryBase(ArraySegment<byte> data, INetLink link)
+    private static NetMessage DeSerializeBinaryBase(ArraySegment<byte> data, INetLink link, int maxMessageSize)
     {
         NetMessage netMessage = new NetMessage(link);
 
@@ -162,15 +162,16 @@ public sealed partial class NetMessage
         BinaryReader binaryReader = new(memorystream);
 
         int headersCount = binaryReader.Read7BitEncodedInt();
+        if (headersCount < 0) throw new InvalidDataException($"Invalid header count: {headersCount}.");
         while (headersCount-->0)
         {
-            string key = binaryReader.ReadUtf8String();
-            string val = binaryReader.ReadUtf8String();
+            string key = binaryReader.ReadUtf8String(maxMessageSize);
+            string val = binaryReader.ReadUtf8String(maxMessageSize);
             netMessage.Headers.Add(key, val);
         }
-        int dataLen = binaryReader.Read7BitEncodedInt(); 
-        if (dataLen > 0) netMessage.Data = binaryReader.ReadBytes(dataLen);
-        netMessage.QueryId = new Guid(binaryReader.ReadBytes(16));
+        int dataLen = binaryReader.Read7BitEncodedInt();
+        netMessage.Data = binaryReader.ReadBytesExactly(dataLen, maxMessageSize);
+        netMessage.QueryId = new Guid(binaryReader.ReadBytesExactly(16, 16));
         netMessage.IsQueryResponse = binaryReader.ReadBoolean();
         netMessage.IsValid = binaryReader.ReadBoolean();
 
@@ -248,6 +249,10 @@ public sealed partial class NetMessage
         if (data.Count < 1) throw new ArgumentException("NetMessage data too short.");
 
         NetLinkSharedBase linkb = (link as NetLinkSharedBase)!;
+        if (data.Count > linkb.MaxIncomingMessageSize)
+        {
+            throw new InvalidDataException($"NetMessage data exceeded the {linkb.MaxIncomingMessageSize} byte limit.");
+        }
 
         MessageFlags flags = (MessageFlags)data.ElementAt(0);
 
@@ -274,7 +279,7 @@ public sealed partial class NetMessage
                 { 
                     throw new ArgumentException("Message encrypted but no AES key provided."); 
                 }
-                decryptedData = Utilities.DecryptData(encryptedData, aesKey);
+                decryptedData = Utilities.DecryptData(encryptedData, aesKey, linkb.MaxIncomingMessageSize);
             }    
             else if (flags.HasFlag(MessageFlags.EncryptedRsa))
             {
@@ -283,7 +288,7 @@ public sealed partial class NetMessage
                 { 
                     throw new ArgumentException("Message encrypted but no RSA key provided."); 
                 }
-                decryptedData = Utilities.DecryptData(encryptedData, decryptionKey);
+                decryptedData = Utilities.DecryptData(encryptedData, decryptionKey, linkb.MaxIncomingMessageSize);
             }
 
             // Signing validation
@@ -317,7 +322,7 @@ public sealed partial class NetMessage
                 MemoryStream decompressionStream = new MemoryStream();
                 using (DeflateStream dstream = new DeflateStream(input, CompressionMode.Decompress))
                 {
-                    dstream.CopyTo(decompressionStream);
+                    Utilities.CopyToBounded(dstream, decompressionStream, linkb.MaxIncomingMessageSize);
                 }
                 decompressedData = decompressionStream.ToArray();
             }
@@ -326,7 +331,7 @@ public sealed partial class NetMessage
 
             try
             {
-                var msg = DeSerializeBinaryBase(baseMessageData, link);
+                var msg = DeSerializeBinaryBase(baseMessageData, link, linkb.MaxIncomingMessageSize);
 
                 msg.IsEncrypted = flags.HasFlag(MessageFlags.EncryptedRsa) || flags.HasFlag(MessageFlags.EncryptedAes) || link.TransportHandlesEncryption;
                 msg.IsCompressed = flags.HasFlag(MessageFlags.Compressed);
@@ -372,6 +377,7 @@ public abstract class NetLinkSharedBase
     public X509Certificate2? Certificate { get; init; }
     internal bool AllowEncryption { get; init; } = true;
     internal bool AllowCompression { get; init; } = true;
+    internal int MaxIncomingMessageSize { get; set; } = NetMessage.MaxMessageSize;
 
     internal bool IsInitiator { get; set; }
     internal bool IsClient { get; set; } = true;

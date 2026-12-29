@@ -30,17 +30,27 @@ public static partial class Utilities
         return memoryStream.ToArray();
     }
 
-    internal static byte[] DecryptData(ArraySegment<byte> data, RSA decryptionKey)
+    internal static byte[] DecryptData(ArraySegment<byte> data, RSA decryptionKey, int? maxMessageSize = null)
     {
+        int maxBytes = maxMessageSize ?? NetMessage.MaxMessageSize;
         MemoryStream memoryStream = new();
         BinaryWriter binaryWriter = new(memoryStream);
         BinaryReader binaryReader = new(new MemoryStream(data.Array!, data.Offset, data.Count));
+        int expectedBlockLength = decryptionKey.KeySize / 8;
 
         while (binaryReader.BaseStream.Position < binaryReader.BaseStream.Length)
         {
             int blockLength = binaryReader.Read7BitEncodedInt();
-            var e = binaryReader.ReadBytes(blockLength);
+            if (blockLength != expectedBlockLength)
+            {
+                throw new InvalidDataException($"Invalid RSA block length: {blockLength}.");
+            }
+            var e = binaryReader.ReadBytesExactly(blockLength, maxBytes);
             var d = decryptionKey.Decrypt(e, RSAEncryptionPadding.OaepSHA256);
+            if (memoryStream.Length + d.Length > maxBytes)
+            {
+                throw new InvalidDataException($"Decrypted message exceeded the {maxBytes} byte limit.");
+            }
             binaryWriter.Write(d);
         }
 
@@ -60,7 +70,7 @@ public static partial class Utilities
         return encrypted;
     }
 
-    internal static byte[] DecryptData(ArraySegment<byte> data, byte[] key)
+    internal static byte[] DecryptData(ArraySegment<byte> data, byte[] key, int? maxMessageSize = null)
     {
         if (data.Count < 16)
         {
@@ -74,7 +84,7 @@ public static partial class Utilities
         aes.IV = iv;
         using ICryptoTransform decryptor = aes.CreateDecryptor();
         var ciphertext = new ArraySegment<byte>(data.Array!, data.Offset + iv.Length, data.Count - iv.Length);
-        return DecryptData(ciphertext, decryptor);
+        return DecryptData(ciphertext, decryptor, maxMessageSize);
     }
 
     internal static byte[] EncryptData(ArraySegment<byte> data, ICryptoTransform encryptor)
@@ -97,10 +107,18 @@ public static partial class Utilities
         return memoryStream.ToArray();
     }
 
-    internal static byte[] DecryptData(ArraySegment<byte> data, ICryptoTransform decryptor)
+    internal static byte[] DecryptData(ArraySegment<byte> data, ICryptoTransform decryptor, int? maxMessageSize = null)
     {
+        if (data.Count < 4) throw new InvalidDataException("Encrypted data too short.");
+
+        int maxBytes = maxMessageSize ?? NetMessage.MaxMessageSize;
         BinaryReader binaryReader = new(new MemoryStream(data.Array!, data.Offset, 4));
         int decryptedLength = binaryReader.ReadInt32();
+        if (decryptedLength < 0 || decryptedLength > maxBytes || decryptedLength > data.Count - 4)
+        {
+            throw new InvalidDataException($"Invalid decrypted data length: {decryptedLength}.");
+        }
+
         using (MemoryStream msDecrypt = new MemoryStream(data.Array!, data.Offset +4, data.Count - 4))
         {
             using (CryptoStream csDecrypt = new CryptoStream(msDecrypt, decryptor, CryptoStreamMode.Read))
@@ -113,7 +131,7 @@ public static partial class Utilities
                     while (total > 0)
                     {
                         int n = srDecrypt.Read(buffer, offset, total);
-                        if (n <= 0) break;
+                        if (n <= 0) throw new InvalidDataException("Decrypted data was truncated.");
                         total -= n;
                         offset += n;
                     }
@@ -121,7 +139,6 @@ public static partial class Utilities
                 }
             }
         }
-        throw new InvalidDataException("Could not decrypt data.");
     }
 
     private static readonly Dictionary<string, X509Certificate2?> CertificateCache = new();

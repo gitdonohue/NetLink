@@ -69,18 +69,29 @@ public static partial class Utilities
         return serverAddr;
     }
 
-    internal static string ReadUtf8String(this BinaryReader reader)
+    internal static byte[] ReadBytesExactly(this BinaryReader reader, int count, int maxCount)
+    {
+        if (count < 0 || count > maxCount)
+        {
+            throw new InvalidDataException($"Invalid data length: {count}.");
+        }
+        if (reader.BaseStream.CanSeek && count > reader.BaseStream.Length - reader.BaseStream.Position)
+        {
+            throw new EndOfStreamException("Unexpected end of stream while reading data.");
+        }
+
+        byte[] buffer = reader.ReadBytes(count);
+        if (buffer.Length != count)
+        {
+            throw new EndOfStreamException("Unexpected end of stream while reading data.");
+        }
+        return buffer;
+    }
+
+    internal static string ReadUtf8String(this BinaryReader reader, int? maxStringLength = null)
     {
         int len = reader.Read7BitEncodedInt();
-        if (len < 0)
-        {
-            throw new InvalidDataException("Invalid UTF-8 string length.");
-        }
-        byte[] buffer = reader.ReadBytes(len);
-        if (buffer.Length != len)
-        {
-            throw new EndOfStreamException("Unexpected end of stream while reading a UTF-8 string.");
-        }
+        byte[] buffer = reader.ReadBytesExactly(len, maxStringLength ?? NetMessage.MaxMessageSize);
         return System.Text.Encoding.UTF8.GetString(buffer);
     }
 
@@ -89,6 +100,23 @@ public static partial class Utilities
         byte[] buffer = System.Text.Encoding.UTF8.GetBytes(s);
         writer.Write7BitEncodedInt(buffer.Length);
         writer.Write(buffer);
+    }
+
+    internal static void CopyToBounded(Stream source, Stream destination, int maxBytes)
+    {
+        byte[] buffer = new byte[81920];
+        long total = 0;
+        while (true)
+        {
+            int read = source.Read(buffer, 0, buffer.Length);
+            if (read <= 0) return;
+            if (total + read > maxBytes)
+            {
+                throw new InvalidDataException($"Decompressed message exceeded the {maxBytes} byte limit.");
+            }
+            destination.Write(buffer, 0, read);
+            total += read;
+        }
     }
 
     // Helper method to avoid having to use try finally blocks to lock the semaphore

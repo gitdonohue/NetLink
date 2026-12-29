@@ -468,9 +468,27 @@ public sealed class NetLinkSocketServer : INetLinkServer
                 {
                     return;
                 }
-                catch (SocketException) when (token.IsCancellationRequested)
+                catch (SocketException e)
                 {
-                    return;
+                    if (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    // A connection can be reset or aborted between completing the TCP
+                    // handshake and being accepted by the listener. On Windows this surfaces
+                    // as a SocketException from AcceptTcpClientAsync. It only affects that
+                    // pending connection and must not terminate the accept loop.
+                    Trace($"Server failed to accept client connection: {e.Message}");
+                    try
+                    {
+                        await Task.Delay(10, token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    continue;
                 }
 
                 if (client == null)

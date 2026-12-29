@@ -73,6 +73,41 @@ public class AggregateServerTests
     }
 
     [Fact]
+    public void AggregateServer_ForwardsV2SecuritySettings()
+    {
+        using var certificate = TestCertificate.Create("NetLinkAggregateV2");
+        Func<X509Certificate2, bool> validator = _ => true;
+        var servers = new INetLinkServer[]
+        {
+            new NetLinkSocketServer(0, "127.0.0.1"),
+            new NetLinkNamedPipeServer("NetLinkTests_AggregateV2"),
+            new NetLinkWebsocketServer(0, "localhost")
+        };
+
+        using var aggregate = new NetLinkAggregateServer(servers)
+        {
+            SecurityMode = NetLinkSecurityMode.RequireV2,
+            RequireClientCertificate = true,
+            TrustedClientCertificate = certificate,
+            ClientCertificateValidator = validator,
+            HandshakeTimeout = TimeSpan.FromSeconds(3)
+        };
+
+        Assert.All(servers, server =>
+        {
+            Assert.Equal(NetLinkSecurityMode.RequireV2,
+                server.GetType().GetProperty(nameof(NetLinkAggregateServer.SecurityMode))!.GetValue(server));
+            Assert.True((bool)server.GetType().GetProperty(nameof(NetLinkAggregateServer.RequireClientCertificate))!.GetValue(server)!);
+            Assert.Same(certificate,
+                server.GetType().GetProperty(nameof(NetLinkAggregateServer.TrustedClientCertificate))!.GetValue(server));
+            Assert.Same(validator,
+                server.GetType().GetProperty(nameof(NetLinkAggregateServer.ClientCertificateValidator))!.GetValue(server));
+            Assert.Equal(TimeSpan.FromSeconds(3),
+                server.GetType().GetProperty(nameof(NetLinkAggregateServer.HandshakeTimeout))!.GetValue(server));
+        });
+    }
+
+    [Fact]
     public async Task AggregateServer_HostsMultipleTransports_AndRoutesPerLink()
     {
         var endpoints = new List<TransportEndpoint>

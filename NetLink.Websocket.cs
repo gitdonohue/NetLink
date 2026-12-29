@@ -15,8 +15,8 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
     public Guid Id => LinkGuid;
 
     public bool IsConnected => websocket?.State == WebSocketState.Open;
-    public bool IsEncrypted => AesKey != null || PublicKeyRsa != null;
-    public bool IsVerified => false; // TODO
+    public bool IsEncrypted => IsAuthenticated || AesKey != null || PublicKeyRsa != null;
+    public bool IsVerified => PeerVerified;
 
     public event EventHandler? OnConnected;
     public event EventHandler? OnDisconnected;
@@ -49,6 +49,7 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
         ServerName = server;
         ServerPort = port;
         Encoding = encoding;
+        ExpectedServerName = server;
     }
 
     public override string ToString() => Id.ToString();
@@ -56,6 +57,12 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
     public async Task ConnectAndProcess(CancellationToken ct)
     {
         ResetAtConnection();
+        if (SecurityMode == NetLinkSecurityMode.RequireV2 && Encoding == EncodingType.Text)
+        {
+            Trace("RequireV2 is not supported on text-mode WebSockets.");
+            Dispose();
+            return;
+        }
 
         ClientWebSocket clientWebSocket = new();
         websocket = clientWebSocket;
@@ -145,7 +152,7 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
         }
         
         Trace("connected.");
-        //OnConnected?.Invoke(this, EventArgs.Empty);
+        StartRequireV2Watchdog();
         _ = Task.Run(() => OnConnected?.Invoke(this, EventArgs.Empty));
 
         await Listen(ct);
@@ -190,9 +197,9 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
                         messageType = result.MessageType;
                         if (result.Count > 0)
                         {
-                            if (messageStream.Length + result.Count > MaxIncomingMessageSize)
+                            if (messageStream.Length + result.Count > MaxWireMessageSize)
                             {
-                                Trace($"WebSocket message exceeded the {MaxIncomingMessageSize} byte limit.");
+                                Trace($"WebSocket message exceeded the {MaxWireMessageSize} byte limit.");
                                 return;
                             }
                             messageStream.Write(receiveBuffer, 0, result.Count);
@@ -232,20 +239,14 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
                     return;
                 }
 
-                _ = Task.Run(async () =>
+                if (message.GetQuery() == "StartEncrypt")
                 {
-                    try
-                    {
-                        await HandleMessageReception(message, ct);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                    }
-                    catch (Exception e)
-                    {
-                        Trace($"{Role} Message handling failed: {e.Message}");
-                    }
-                });
+                    await ProcessReceivedMessage(message, ct);
+                }
+                else
+                {
+                    _ = Task.Run(() => ProcessReceivedMessage(message, ct));
+                }
             }
         }
         finally
@@ -344,6 +345,12 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
         Trace($"{Role} Sending query: {query}");
         if (IsConnected)
         {
+            if (!await WaitForSendReadyAsync(ct))
+            {
+                return INetLink.CreateResponse(query, false,
+                    ct.IsCancellationRequested ? "Cancelled" :
+                    DisconnectedToken.IsCancellationRequested ? "Disconnected" : "Authentication required");
+            }
             CancellationToken disconnectToken = DisconnectedToken;
             using CancellationTokenSource linkedCts =
                 CancellationTokenSource.CreateLinkedTokenSource(disconnectToken, ct);
@@ -356,7 +363,17 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
 
             try
             {
-                if (!await SendInternal(SerializeMessage(query), linkedCts.Token))
+                bool sent;
+                await OutboundGate.WaitAsync(linkedCts.Token);
+                try
+                {
+                    sent = await SendInternal(SerializeMessage(query), linkedCts.Token);
+                }
+                finally
+                {
+                    OutboundGate.Release();
+                }
+                if (!sent)
                 {
                     PendingRequests.TryRemove(query.QueryId, out _); // Clean up
                     return INetLink.CreateResponse(query, false, "Request failed");
@@ -394,6 +411,11 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
     public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get; init; } = null;
     public bool AllowEncryption { get; init; } = true;
     public bool AllowOutgoingCompression { get; init; } = true;
+    public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.RequireV2;
+    public bool RequireClientCertificate { get; init; }
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get; init; }
+    public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get; init; }
+    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     public event Action<INetLink>? LinkEstablished;
     public event Action<INetLink>? LinkTerminated;
@@ -529,7 +551,12 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
             link = new NetLinkWebsocket(webSocket, socketGuid, encoding, Certificate)
             {
                 AllowCompression = this.AllowOutgoingCompression,
-                AllowEncryption = this.AllowEncryption
+                AllowEncryption = this.AllowEncryption,
+                SecurityMode = this.SecurityMode,
+                RequireClientCertificate = this.RequireClientCertificate,
+                TrustedClientCertificate = this.TrustedClientCertificate,
+                ClientCertificateValidator = this.ClientCertificateValidator,
+                HandshakeTimeout = this.HandshakeTimeout
             };
             lock (linksGate)
             {

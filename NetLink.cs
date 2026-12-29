@@ -29,6 +29,16 @@ namespace NetLink;
 //
 
 
+public enum NetLinkSecurityMode
+{
+    /// <summary>Use the original NetLink protocol only.</summary>
+    Legacy = 0,
+    /// <summary>Prefer authenticated V2 when both peers support it, otherwise fall back to V1.</summary>
+    Auto = 1,
+    /// <summary>Require authenticated V2 and reject legacy/unauthenticated peers.</summary>
+    RequireV2 = 2
+}
+
 public interface INetLink : IDisposable
 {
     Guid Id { get; }
@@ -41,6 +51,11 @@ public interface INetLink : IDisposable
 
     [System.Text.Json.Serialization.JsonIgnore]
     public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get; }
+
+    public NetLinkSecurityMode SecurityMode { get => NetLinkSecurityMode.RequireV2; set { } }
+    public bool IsAuthenticated => false;
+    public int ProtocolVersion => 1;
+    public bool IsVerified => false;
 
     event EventHandler? OnConnected;
     event EventHandler? OnDisconnected;
@@ -64,6 +79,11 @@ public interface INetLinkServer : IDisposable
     bool AllowEncryption { init; }
     bool AllowOutgoingCompression { init; }
     System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { init; }
+    NetLinkSecurityMode SecurityMode { get => NetLinkSecurityMode.RequireV2; init { } }
+    bool RequireClientCertificate { get => false; init { } }
+    System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get => null; init { } }
+    Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get => null; init { } }
+    TimeSpan HandshakeTimeout { get => TimeSpan.FromSeconds(10); init { } }
 
     event Action<INetLink>? LinkEstablished;
     event Action<INetLink>? LinkTerminated;
@@ -91,7 +111,8 @@ public sealed partial class NetMessage
     public bool IsQueryResponse { get; internal set; } = false;
     public bool IsEncrypted { get; internal set; }
     public bool IsCompressed { get; internal set; }
-    [System.Text.Json.Serialization.JsonIgnore] public bool IsVerified { get; internal set; } // TODO
+    public int ProtocolVersion { get; internal set; } = 1;
+    [System.Text.Json.Serialization.JsonIgnore] public bool IsVerified { get; internal set; }
     
     public INetLink Link { get; init; }
 

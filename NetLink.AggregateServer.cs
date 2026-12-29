@@ -37,6 +37,61 @@ public sealed class NetLinkAggregateServer : INetLinkServer
         }
     }
 
+    private NetLinkSecurityMode securityMode = NetLinkSecurityMode.RequireV2;
+    public NetLinkSecurityMode SecurityMode
+    {
+        get => securityMode;
+        init
+        {
+            securityMode = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(SecurityMode), value); }
+        }
+    }
+
+    private bool requireClientCertificate;
+    public bool RequireClientCertificate
+    {
+        get => requireClientCertificate;
+        init
+        {
+            requireClientCertificate = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(RequireClientCertificate), value); }
+        }
+    }
+
+    private System.Security.Cryptography.X509Certificates.X509Certificate2? trustedClientCertificate;
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate
+    {
+        get => trustedClientCertificate;
+        init
+        {
+            trustedClientCertificate = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(TrustedClientCertificate), value); }
+        }
+    }
+
+    private Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? clientCertificateValidator;
+    public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator
+    {
+        get => clientCertificateValidator;
+        init
+        {
+            clientCertificateValidator = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(ClientCertificateValidator), value); }
+        }
+    }
+
+    private TimeSpan handshakeTimeout = TimeSpan.FromSeconds(10);
+    public TimeSpan HandshakeTimeout
+    {
+        get => handshakeTimeout;
+        init
+        {
+            handshakeTimeout = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(HandshakeTimeout), value); }
+        }
+    }
+
     private static void SetServerSetting(INetLinkServer server, string propertyName, object? value)
     {
         // INetLinkServer exposes init-only settings so existing implementations remain

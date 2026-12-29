@@ -157,6 +157,37 @@ https://certificatetools.com/
 
 To disable encryption, you can set the ```AllowEncryption``` property to false on the server.
 
+### V2 protocol (default)
+
+The V2 protocol is the default. `SecurityMode` controls protocol policy:
+
+- `NetLinkSecurityMode.RequireV2` (default): require V2 protocol framing and reject legacy peers.
+- `NetLinkSecurityMode.Auto`: use V2 when both peers support it, otherwise fall back to V1.
+- `NetLinkSecurityMode.Legacy`: V1 only, for compatibility with older peers or transports that do not support V2.
+
+V2 supports certificate-authenticated ECDH P-256 key exchange, signed handshake transcripts, AES-256-GCM packet encryption and integrity, unique per-direction sequence numbers, and rejection of legacy packets after V2 negotiation. It is supported on binary transports (TCP sockets, named pipes and binary WebSockets).
+
+V2 does not require encryption. When `AllowEncryption` is true (the server default) and the server has a usable certificate with a private key, V2 negotiates encrypted traffic:
+```
+var server = new NetLinkSocketServer(port: 4444, server: "127.0.0.1")
+{
+    Certificate = serverCertificate
+};
+```
+```
+INetLink client = new NetLinkSocket("127.0.0.1", 4444)
+{
+    TrustedServerCertificate = serverCertificate
+};
+```
+When encryption is disabled (`AllowEncryption = false`) or no usable server certificate is available, V2 peers negotiate an unencrypted V2 link. `RequireV2` still rejects V1 peers in that case.
+
+By default, peer certificates are validated against the system certificate chain and server hostname. Applications can instead set `TrustedServerCertificate` (exact certificate pin) or `ServerCertificateValidator`. For mutual authentication, set `RequireClientCertificate = true` on the server and configure `TrustedClientCertificate` or `ClientCertificateValidator`; configure the client certificate on the client link as before. Mutual client-certificate authentication requires an encrypted V2 handshake.
+
+`Auto` preserves interoperability with older peers but cannot prevent downgrade attacks when a legacy fallback is allowed. Use `RequireV2` on both ends to require V2 framing; use it together with an encryption certificate and trust configuration when authenticated encryption is mandatory. Text-mode WebSockets do not support V2. V2 is implemented in the C# library; the bundled JavaScript, Python and C++ example clients remain V1 and require the server to use `Legacy` or `Auto` (they are rejected by `RequireV2`).
+
+For V2 links, `ProtocolVersion == 2`; `IsAuthenticated` is true only for certificate-authenticated encrypted V2 sessions, while `IsVerified` reports whether the peer's certificate was authenticated. Encrypted V2 packets report `IsEncrypted` and `IsVerified`; unencrypted V2 packets report both as false with `ProtocolVersion == 2`.
+
 ## Caveat Emptor
 
 This package is meant to be a time-saver, easy to use, client-server library, for IPC or LAN use.  It is not meant as a robust, secure, highly scalable or performant system for a large number of connections.

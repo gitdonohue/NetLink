@@ -21,8 +21,8 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
     public Guid Id => LinkGuid;
 
     public bool IsConnected => StreamIn?.IsConnected ?? false;
-    public bool IsEncrypted => AesKey != null || PublicKeyRsa != null;
-    public bool IsVerified => false; // TODO
+    public bool IsEncrypted => IsAuthenticated || AesKey != null || PublicKeyRsa != null;
+    public bool IsVerified => PeerVerified;
 
 	IReadOnlyDictionary<string, string> INetLink.Properties => Properties;
 
@@ -39,6 +39,7 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
     {
         ServerName = server;
         ServerPipeName = pipeName;
+        ExpectedServerName = server == "." ? null : server;
         IsInitiator = true;
     }
 
@@ -136,12 +137,10 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
                 return;
             }
             Trace("Client Connected to link pipe.");
-            //IsConnected = true;
-            //OnConnected?.Invoke(this, EventArgs.Empty);
-            _ = Task.Run(() => OnConnected?.Invoke(this, EventArgs.Empty));
-
             StreamIn = linkPipeClientIn;
             StreamOut = linkPipeClientOut;
+            StartRequireV2Watchdog();
+            _ = Task.Run(() => OnConnected?.Invoke(this, EventArgs.Empty));
 
             await Listen(ct);
 
@@ -166,13 +165,16 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
 
         try
         {
-            while (!ct.IsCancellationRequested && StreamIn.IsConnected)
+            while (!ct.IsCancellationRequested)
             {
+                PipeStream? inputStream = StreamIn;
+                if (inputStream == null || !inputStream.IsConnected) break;
+
                 byte[]? packet;
                 try
                 {
                     //Trace($"{Role} Waiting for ReceivePacket...");
-                    packet = await ReceivePacket(StreamIn, ct);
+                    packet = await ReceivePacket(inputStream, ct);
                 }
                 catch (OperationCanceledException)
                 {
@@ -204,20 +206,14 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
                         break;
                     }
 
-                    _ = Task.Run(async () =>
+                    if (message.GetQuery() == "StartEncrypt")
                     {
-                        try
-                        {
-                            await HandleMessageReception(message, ct);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                        }
-                        catch (Exception e)
-                        {
-                            Trace($"{Role} Message handling failed: {e.Message}");
-                        }
-                    });
+                        await ProcessReceivedMessage(message, ct);
+                    }
+                    else
+                    {
+                        _ = Task.Run(() => ProcessReceivedMessage(message, ct));
+                    }
                 }
                 else
                 {
@@ -273,7 +269,7 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
         }
 
         int len = BitConverter.ToInt32(buffer, 0);
-        if (len <= 0 || len > MaxIncomingMessageSize) throw new IOException($"Invalid packet length: {len}");
+        if (len <= 0 || len > MaxWireMessageSize) throw new IOException($"Invalid packet length: {len}");
         //Trace($"{Role} Packet receiving ({len})...");
         buffer = new byte[len];
         int offset = 0;
@@ -321,6 +317,12 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
         Trace($"{Role} Sending query: {query}");
         if (IsConnected)
         {
+            if (!await WaitForSendReadyAsync(ct))
+            {
+                return INetLink.CreateResponse(query, false,
+                    ct.IsCancellationRequested ? "Cancelled" :
+                    DisconnectedToken.IsCancellationRequested ? "Disconnected" : "Authentication required");
+            }
             CancellationToken disconnectToken = DisconnectedToken;
             using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(disconnectToken, ct);
             using SemaphoreSlim requestSemaphore = new(0);
@@ -331,7 +333,17 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
             }
             try
             {
-                if (!await SendInternal(SerializeMessage(query), linkedCts.Token))
+                bool sent;
+                await OutboundGate.WaitAsync(linkedCts.Token);
+                try
+                {
+                    sent = await SendInternal(SerializeMessage(query), linkedCts.Token);
+                }
+                finally
+                {
+                    OutboundGate.Release();
+                }
+                if (!sent)
                 {
                     PendingRequests.TryRemove(query.QueryId, out _); // Clean up
                     return INetLink.CreateResponse(query, false, "Request failed");
@@ -365,6 +377,11 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
     public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get; init; } = null;
     public bool AllowEncryption { get; init; } = true;
     public bool AllowOutgoingCompression { get; init; } = true;
+    public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.RequireV2;
+    public bool RequireClientCertificate { get; init; }
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get; init; }
+    public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get; init; }
+    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     public event Action<INetLink>? LinkEstablished;
     public event Action<INetLink>? LinkTerminated;
@@ -491,7 +508,12 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
             link = new NetLinkNamedPipe(linkPipeIncomming, linkPipeOutgoing, linkGuid, Certificate)
             {
                 AllowCompression = this.AllowOutgoingCompression,
-                AllowEncryption = this.AllowEncryption
+                AllowEncryption = this.AllowEncryption,
+                SecurityMode = this.SecurityMode,
+                RequireClientCertificate = this.RequireClientCertificate,
+                TrustedClientCertificate = this.TrustedClientCertificate,
+                ClientCertificateValidator = this.ClientCertificateValidator,
+                HandshakeTimeout = this.HandshakeTimeout
             };
             lock (linksGate)
             {

@@ -46,19 +46,34 @@ public sealed class TransportServer : IAsyncDisposable
         {
             AllowEncryption = options.AllowEncryption,
             AllowOutgoingCompression = options.AllowOutgoingCompression,
-            Certificate = options.ServerCertificate
+            Certificate = options.ServerCertificate,
+            SecurityMode = options.ServerSecurityMode ?? options.SecurityMode,
+            RequireClientCertificate = options.RequireClientCertificate,
+            TrustedClientCertificate = options.TrustedClientCertificate,
+            ClientCertificateValidator = options.ClientCertificateValidator,
+            HandshakeTimeout = options.HandshakeTimeout ?? TimeSpan.FromSeconds(10)
         },
         TransportKind.NamedPipe => new NetLinkNamedPipeServer(endpoint.PipeName)
         {
             AllowEncryption = options.AllowEncryption,
             AllowOutgoingCompression = options.AllowOutgoingCompression,
-            Certificate = options.ServerCertificate
+            Certificate = options.ServerCertificate,
+            SecurityMode = options.ServerSecurityMode ?? options.SecurityMode,
+            RequireClientCertificate = options.RequireClientCertificate,
+            TrustedClientCertificate = options.TrustedClientCertificate,
+            ClientCertificateValidator = options.ClientCertificateValidator,
+            HandshakeTimeout = options.HandshakeTimeout ?? TimeSpan.FromSeconds(10)
         },
         TransportKind.WebSocketBinary or TransportKind.WebSocketText => new NetLinkWebsocketServer(endpoint.Port, endpoint.Host)
         {
             AllowEncryption = options.AllowEncryption,
             AllowOutgoingCompression = options.AllowOutgoingCompression,
-            Certificate = options.ServerCertificate
+            Certificate = options.ServerCertificate,
+            SecurityMode = options.ServerSecurityMode ?? options.SecurityMode,
+            RequireClientCertificate = options.RequireClientCertificate,
+            TrustedClientCertificate = options.TrustedClientCertificate,
+            ClientCertificateValidator = options.ClientCertificateValidator,
+            HandshakeTimeout = options.HandshakeTimeout ?? TimeSpan.FromSeconds(10)
         },
         _ => throw new ArgumentOutOfRangeException(nameof(endpoint), endpoint.Kind, null)
     };

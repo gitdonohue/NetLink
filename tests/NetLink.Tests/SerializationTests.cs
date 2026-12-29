@@ -15,7 +15,8 @@ public class SerializationTests
         _ = id;
         return new NetLinkSocket("127.0.0.1", 0)
         {
-            AllowCompression = allowCompression
+            AllowCompression = allowCompression,
+            SecurityMode = NetLinkSecurityMode.Legacy
         };
     }
 

@@ -36,16 +36,26 @@ public sealed class TransportClient : IAsyncDisposable
         return new TransportClient(endpoint.Kind, link);
     }
 
-    private static INetLink CreateClient(TransportEndpoint endpoint, LinkOptions options) => endpoint.Kind switch
+    private static INetLink CreateClient(TransportEndpoint endpoint, LinkOptions options)
     {
-        TransportKind.Socket => new NetLinkSocket(endpoint.Host, endpoint.Port, options.ClientCertificate),
-        TransportKind.NamedPipe => new NetLinkNamedPipe(endpoint.Host, endpoint.PipeName, options.ClientCertificate),
-        TransportKind.WebSocketBinary => new NetLinkWebsocket(
-            endpoint.Host, endpoint.Port, NetLinkWebsocket.EncodingType.Binary, options.ClientCertificate),
-        TransportKind.WebSocketText => new NetLinkWebsocket(
-            endpoint.Host, endpoint.Port, NetLinkWebsocket.EncodingType.Text, options.ClientCertificate),
-        _ => throw new ArgumentOutOfRangeException(nameof(endpoint), endpoint.Kind, null)
-    };
+        INetLink link = endpoint.Kind switch
+        {
+            TransportKind.Socket => new NetLinkSocket(endpoint.Host, endpoint.Port, options.ClientCertificate),
+            TransportKind.NamedPipe => new NetLinkNamedPipe(endpoint.Host, endpoint.PipeName, options.ClientCertificate),
+            TransportKind.WebSocketBinary => new NetLinkWebsocket(
+                endpoint.Host, endpoint.Port, NetLinkWebsocket.EncodingType.Binary, options.ClientCertificate),
+            TransportKind.WebSocketText => new NetLinkWebsocket(
+                endpoint.Host, endpoint.Port, NetLinkWebsocket.EncodingType.Text, options.ClientCertificate),
+            _ => throw new ArgumentOutOfRangeException(nameof(endpoint), endpoint.Kind, null)
+        };
+
+        var shared = (NetLinkSharedBase)link;
+        shared.SecurityMode = options.ClientSecurityMode ?? options.SecurityMode;
+        shared.TrustedServerCertificate = options.TrustedServerCertificate;
+        shared.ServerCertificateValidator = options.ServerCertificateValidator;
+        shared.HandshakeTimeout = options.HandshakeTimeout ?? TimeSpan.FromSeconds(10);
+        return link;
+    }
 
     private static async Task ObserveRunTaskAsync(Task task)
     {

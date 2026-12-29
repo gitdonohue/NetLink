@@ -13,7 +13,10 @@ public class RegressionTests
 {
     private static NetLinkSocket NewLink()
     {
-        return new NetLinkSocket("127.0.0.1", 0);
+        return new NetLinkSocket("127.0.0.1", 0)
+        {
+            SecurityMode = NetLinkSecurityMode.Legacy
+        };
     }
 
     [Fact]
@@ -302,7 +305,10 @@ public class RegressionTests
             return socket;
         });
 
-        using INetLink client = new NetLinkWebsocket("localhost", port, encoding);
+        using INetLink client = new NetLinkWebsocket("localhost", port, encoding)
+        {
+            SecurityMode = NetLinkSecurityMode.Legacy
+        };
         var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnConnected += (_, _) => connected.TrySetResult();
         var clientTask = client.ConnectAndProcess(cts.Token);
@@ -516,6 +522,7 @@ public class RegressionTests
         using var server = new NetLinkSocketServer(port, "127.0.0.1")
         {
             AllowEncryption = false,
+            SecurityMode = NetLinkSecurityMode.Legacy,
             QueryHandler = (link, query, _) => Task.FromResult(link.CreateResponse(query, true, "alive"))
         };
         var runTask = server.Run(serverCts.Token);
@@ -531,7 +538,10 @@ public class RegressionTests
         await Task.Delay(200);
         Assert.False(runTask.IsFaulted, runTask.Exception?.ToString());
 
-        INetLink client = new NetLinkSocket("127.0.0.1", port);
+        INetLink client = new NetLinkSocket("127.0.0.1", port)
+        {
+            SecurityMode = NetLinkSecurityMode.Legacy
+        };
         var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnConnected += (_, _) => connected.TrySetResult();
         var clientTask = Task.Run(() => client.ConnectAndProcess(clientCts.Token));

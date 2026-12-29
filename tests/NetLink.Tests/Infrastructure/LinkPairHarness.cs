@@ -69,6 +69,16 @@ public sealed class LinkPairHarness : IAsyncDisposable
             "the encryption handshake to complete on both ends");
     }
 
+    public Task WaitForAuthenticationAsync(TimeSpan? timeout = null)
+    {
+        var effectiveTimeout = timeout ?? AsyncWait.DefaultTimeout;
+        return AsyncWait.WaitUntilAsync(
+            () => Client is NetLinkSharedBase clientBase && clientBase.IsAuthenticated &&
+                  ServerLink is NetLinkSharedBase serverBase && serverBase.IsAuthenticated,
+            effectiveTimeout,
+            "V2 authentication to complete on both ends");
+    }
+
     public async ValueTask DisposeAsync()
     {
         await ClientHost.DisposeAsync().ConfigureAwait(false);

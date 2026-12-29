@@ -186,6 +186,47 @@ public static partial class Utilities
         }
     }
 
+    internal static byte[] EncryptAesGcm(byte[] key, byte[] nonce, byte[] plaintext, byte[] associatedData)
+    {
+        byte[] output = new byte[plaintext.Length + 16];
+        using AesGcm aesGcm = new(key, 16);
+        aesGcm.Encrypt(
+            nonce,
+            plaintext,
+            output.AsSpan(0, plaintext.Length),
+            output.AsSpan(plaintext.Length, 16),
+            associatedData);
+        return output;
+    }
+
+    internal static byte[] DecryptAesGcm(
+        byte[] key,
+        byte[] nonce,
+        ArraySegment<byte> ciphertextAndTag,
+        byte[] associatedData,
+        int maxPlaintextSize)
+    {
+        if (ciphertextAndTag.Count < 16)
+        {
+            throw new InvalidDataException("Encrypted V2 data is too short.");
+        }
+        int plaintextLength = ciphertextAndTag.Count - 16;
+        if (plaintextLength > maxPlaintextSize)
+        {
+            throw new InvalidDataException($"Decrypted message exceeded the {maxPlaintextSize} byte limit.");
+        }
+
+        byte[] plaintext = new byte[plaintextLength];
+        using AesGcm aesGcm = new(key, 16);
+        aesGcm.Decrypt(
+            nonce,
+            ciphertextAndTag.AsSpan(0, plaintextLength),
+            ciphertextAndTag.AsSpan(plaintextLength, 16),
+            plaintext,
+            associatedData);
+        return plaintext;
+    }
+
     internal static byte[] GenerateAesKey() => Guid.NewGuid().ToByteArray();
 
     internal static ICryptoTransform GetAesEncryptor(INetLink link, byte[] key)

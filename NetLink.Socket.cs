@@ -15,8 +15,8 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
     public Guid Id => LinkGuid;
 
     public bool IsConnected => NetworkStream?.Socket.Connected ?? false;
-    public bool IsEncrypted => AesKey != null || PublicKeyRsa != null;
-    public bool IsVerified => false; // TODO
+    public bool IsEncrypted => IsAuthenticated || AesKey != null || PublicKeyRsa != null;
+    public bool IsVerified => PeerVerified;
 
 	IReadOnlyDictionary<string, string> INetLink.Properties => Properties;
 
@@ -33,6 +33,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
     {
         ServerName = server;
         ServerPort = port;
+        ExpectedServerName = server;
         IsInitiator = true;
     }
 
@@ -117,6 +118,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
             var clientStream = new NetworkStream(clientSocket, ownsSocket: true);
 
             NetworkStream = clientStream;
+            StartRequireV2Watchdog();
 
             try
             {
@@ -178,20 +180,14 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
                         continue;
                     }
 
-                    _ = Task.Run(async () =>
+                    if (message.GetQuery() == "StartEncrypt")
                     {
-                        try
-                        {
-                            await HandleMessageReception(message, ct);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                        }
-                        catch (Exception e)
-                        {
-                            Trace($"{Role} Message handling failed: {e.Message}");
-                        }
-                    });
+                        await ProcessReceivedMessage(message, ct);
+                    }
+                    else
+                    {
+                        _ = Task.Run(() => ProcessReceivedMessage(message, ct));
+                    }
                 }
                 else
                 {
@@ -256,7 +252,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
             }
 
             int len = BitConverter.ToInt32(buffer, 0);
-            if (len <= 0 || len > MaxIncomingMessageSize) throw new IOException($"Invalid packet length: {len}");
+            if (len <= 0 || len > MaxWireMessageSize) throw new IOException($"Invalid packet length: {len}");
             buffer = new byte[len];
             //Trace($"{Role} Packet receiving ({len})...");
             int offset = 0;
@@ -312,6 +308,12 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
         {
             if (IsConnected)
             {
+                if (!await WaitForSendReadyAsync(ct))
+                {
+                    return INetLink.CreateResponse(query, false,
+                        ct.IsCancellationRequested ? "Cancelled" :
+                        DisconnectedToken.IsCancellationRequested ? "Disconnected" : "Authentication required");
+                }
                 CancellationToken disconnectToken = DisconnectedToken;
                 using CancellationTokenSource linkedCts =
                     CancellationTokenSource.CreateLinkedTokenSource(disconnectToken, ct);
@@ -324,7 +326,17 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
 
                 try
                 {
-                    if (!await SendInternal(SerializeMessage(query), linkedCts.Token))
+                    bool sent;
+                    await OutboundGate.WaitAsync(linkedCts.Token);
+                    try
+                    {
+                        sent = await SendInternal(SerializeMessage(query), linkedCts.Token);
+                    }
+                    finally
+                    {
+                        OutboundGate.Release();
+                    }
+                    if (!sent)
                     {
                         PendingRequests.TryRemove(query.QueryId, out _); // Clean up
                         return INetLink.CreateResponse(query, false, "Request failed");
@@ -368,6 +380,11 @@ public sealed class NetLinkSocketServer : INetLinkServer
     public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get; init; } = null;
     public bool AllowEncryption { get; init; } = true;
     public bool AllowOutgoingCompression { get; init; } = true;
+    public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.RequireV2;
+    public bool RequireClientCertificate { get; init; }
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get; init; }
+    public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get; init; }
+    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     public event Action<INetLink>? LinkEstablished;
     public event Action<INetLink>? LinkTerminated;
@@ -502,7 +519,12 @@ public sealed class NetLinkSocketServer : INetLinkServer
             link = new NetLinkSocket(clientStream, linkGuid, Certificate)
             {
                 AllowCompression = this.AllowOutgoingCompression,
-                AllowEncryption = this.AllowEncryption
+                AllowEncryption = this.AllowEncryption,
+                SecurityMode = this.SecurityMode,
+                RequireClientCertificate = this.RequireClientCertificate,
+                TrustedClientCertificate = this.TrustedClientCertificate,
+                ClientCertificateValidator = this.ClientCertificateValidator,
+                HandshakeTimeout = this.HandshakeTimeout
             };
             string remote = client.Client.RemoteEndPoint?.ToString() ?? string.Empty;
             link.SetProperty("remote", remote);

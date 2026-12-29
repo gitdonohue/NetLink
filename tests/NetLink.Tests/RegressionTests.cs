@@ -391,6 +391,41 @@ public class RegressionTests
         Assert.DoesNotContain(link, server.Server.GetLinks());
     }
 
+    [Fact]
+    public async Task NamedPipeClient_ZeroLengthFrame_RaisesDisconnectedWithoutFaulting()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string pipeName = $"NetLinkTests_{Guid.NewGuid():N}";
+        Guid linkGuid = Guid.NewGuid();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var primary = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var serverOut = new NamedPipeServerStream($"{pipeName}:{linkGuid}:MOSI", PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var serverIn = new NamedPipeServerStream($"{pipeName}:{linkGuid}:MISO", PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+
+        var serverTask = Task.Run(async () =>
+        {
+            await primary.WaitForConnectionAsync(cts.Token);
+            await primary.WriteAsync(linkGuid.ToByteArray(), cts.Token);
+            await serverOut.WaitForConnectionAsync(cts.Token);
+            await serverIn.WaitForConnectionAsync(cts.Token);
+            await serverOut.WriteAsync(BitConverter.GetBytes(0), cts.Token);
+            await serverOut.FlushAsync(cts.Token);
+        });
+
+        using var client = new NetLinkNamedPipe(".", pipeName);
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnDisconnected += (_, _) => disconnected.TrySetResult();
+
+        var clientTask = client.ConnectAndProcess(cts.Token);
+        await serverTask.WithTimeout(TimeSpan.FromSeconds(5), "raw named-pipe server handshake");
+        await clientTask.WithTimeout(TimeSpan.FromSeconds(5), "client processing after zero-length frame");
+        await disconnected.Task.WithTimeout(TimeSpan.FromSeconds(5), "client OnDisconnected event");
+    }
+
     [Theory]
     [MemberData(nameof(TransportData.All), MemberType = typeof(TransportData))]
     public async Task ConnectAndProcess_WithAlreadyCanceledToken_CompletesWithoutThrowing(TransportKind kind)

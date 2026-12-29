@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
 using NetLink.Tests.Infrastructure;
@@ -52,9 +53,11 @@ public class AggregateServerTests
     }
 
     [Fact]
-    public void AggregateServer_ExplicitSettingsAreForwarded()
+    public void AggregateServer_SettingPropertiesThrowAndDoNotModifyInnerServers()
     {
         using var certificate = TestCertificate.Create("NetLinkAggregateOverrides");
+        using var otherCertificate = TestCertificate.Create("NetLinkAggregateOverrideAttempt");
+        Func<X509Certificate2, bool> validator = _ => true;
         var servers = new INetLinkServer[]
         {
             new NetLinkSocketServer(0, "127.0.0.1") { Certificate = certificate },
@@ -62,53 +65,36 @@ public class AggregateServerTests
             new NetLinkWebsocketServer(0, "localhost") { Certificate = certificate }
         };
 
-        using var aggregate = new NetLinkAggregateServer(servers)
+        using var aggregate = new NetLinkAggregateServer(servers);
+        var assignments = new (string PropertyName, object? Value)[]
         {
-            Certificate = null,
-            AllowEncryption = false,
-            AllowOutgoingCompression = false
+            (nameof(NetLinkAggregateServer.Certificate), otherCertificate),
+            (nameof(NetLinkAggregateServer.AllowEncryption), false),
+            (nameof(NetLinkAggregateServer.AllowOutgoingCompression), false),
+            (nameof(NetLinkAggregateServer.SecurityMode), NetLinkSecurityMode.Legacy),
+            (nameof(NetLinkAggregateServer.WaitForEncryptionHandshake), false),
+            (nameof(NetLinkAggregateServer.UseEphemeralSelfSignedCertificate), true),
+            (nameof(NetLinkAggregateServer.RequireClientCertificate), true),
+            (nameof(NetLinkAggregateServer.TrustedClientCertificate), otherCertificate),
+            (nameof(NetLinkAggregateServer.ClientCertificateValidator), validator),
+            (nameof(NetLinkAggregateServer.HandshakeTimeout), TimeSpan.FromSeconds(3))
         };
 
-        Assert.All(servers, server => AssertSettings(server, certificate: null, allowEncryption: false, allowOutgoingCompression: false));
-    }
-
-    [Fact]
-    public void AggregateServer_ForwardsV2SecuritySettings()
-    {
-        using var certificate = TestCertificate.Create("NetLinkAggregateV2");
-        Func<X509Certificate2, bool> validator = _ => true;
-        var servers = new INetLinkServer[]
+        foreach (var (propertyName, value) in assignments)
         {
-            new NetLinkSocketServer(0, "127.0.0.1"),
-            new NetLinkNamedPipeServer("NetLinkTests_AggregateV2"),
-            new NetLinkWebsocketServer(0, "localhost")
-        };
+            PropertyInfo property = typeof(NetLinkAggregateServer).GetProperty(propertyName)!;
+            TargetInvocationException exception = Assert.Throws<TargetInvocationException>(
+                () => property.SetValue(aggregate, value));
+            InvalidOperationException inner = Assert.IsType<InvalidOperationException>(exception.InnerException);
+            Assert.Contains("each inner server", inner.Message, StringComparison.OrdinalIgnoreCase);
+        }
 
-        using var aggregate = new NetLinkAggregateServer(servers)
-        {
-            SecurityMode = NetLinkSecurityMode.RequireV2,
-            WaitForEncryptionHandshake = true,
-            UseEphemeralSelfSignedCertificate = true,
-            RequireClientCertificate = true,
-            TrustedClientCertificate = certificate,
-            ClientCertificateValidator = validator,
-            HandshakeTimeout = TimeSpan.FromSeconds(3)
-        };
+        Assert.Throws<InvalidOperationException>(() =>
+            new NetLinkAggregateServer(servers) { AllowEncryption = false });
+        Assert.Throws<InvalidOperationException>(() =>
+            new NetLinkAggregateServer(servers) { SecurityMode = NetLinkSecurityMode.Auto });
 
-        Assert.All(servers, server =>
-        {
-            Assert.Equal(NetLinkSecurityMode.RequireV2,
-                server.GetType().GetProperty(nameof(NetLinkAggregateServer.SecurityMode))!.GetValue(server));
-            Assert.True((bool)server.GetType().GetProperty(nameof(NetLinkAggregateServer.WaitForEncryptionHandshake))!.GetValue(server)!);
-            Assert.True((bool)server.GetType().GetProperty(nameof(NetLinkAggregateServer.UseEphemeralSelfSignedCertificate))!.GetValue(server)!);
-            Assert.True((bool)server.GetType().GetProperty(nameof(NetLinkAggregateServer.RequireClientCertificate))!.GetValue(server)!);
-            Assert.Same(certificate,
-                server.GetType().GetProperty(nameof(NetLinkAggregateServer.TrustedClientCertificate))!.GetValue(server));
-            Assert.Same(validator,
-                server.GetType().GetProperty(nameof(NetLinkAggregateServer.ClientCertificateValidator))!.GetValue(server));
-            Assert.Equal(TimeSpan.FromSeconds(3),
-                server.GetType().GetProperty(nameof(NetLinkAggregateServer.HandshakeTimeout))!.GetValue(server));
-        });
+        Assert.All(servers, server => AssertSettings(server, certificate, allowEncryption: true, allowOutgoingCompression: true));
     }
 
     [Fact]

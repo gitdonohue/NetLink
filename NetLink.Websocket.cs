@@ -542,8 +542,22 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
                 return;
             }
 
+            string? selectedSubProtocol = null;
+            string? requestedSubProtocols = context.Request.Headers["Sec-WebSocket-Protocol"];
+            if (!string.IsNullOrWhiteSpace(requestedSubProtocols))
+            {
+                foreach (string protocol in requestedSubProtocols.Split(','))
+                {
+                    if (protocol.Trim().Equals("netlink-v2", StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedSubProtocol = "netlink-v2";
+                        break;
+                    }
+                }
+            }
+
             HttpListenerWebSocketContext? webSocketContext =
-                await context.AcceptWebSocketAsync(subProtocol: null).WithCancellationToken(ct);
+                await context.AcceptWebSocketAsync(subProtocol: selectedSubProtocol).WithCancellationToken(ct);
 
             if (webSocketContext is null) throw new InvalidOperationException("webSocketContext error");
 
@@ -552,7 +566,8 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
 
             NetLinkWebsocket.EncodingType encoding = NetLinkWebsocket.EncodingType.Binary;
 
-            bool useTextEncoding = webSocketContext.Headers.AllKeys.Contains("User-Agent");
+            bool useTextEncoding = selectedSubProtocol == null &&
+                                   webSocketContext.Headers.AllKeys.Contains("User-Agent");
             if (useTextEncoding)
             {
                 encoding = NetLinkWebsocket.EncodingType.Text;

@@ -1,3 +1,4 @@
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using NetLink.Tests.Infrastructure;
@@ -16,6 +17,68 @@ public class V2SecurityTests
         NetLinkWebsocket websocket => websocket.IsEncrypted,
         _ => throw new InvalidOperationException($"Unexpected link type {link.GetType().Name}.")
     };
+
+    private static async Task<byte[]> ReceiveBinaryAsync(ClientWebSocket socket, CancellationToken ct)
+    {
+        byte[] buffer = new byte[4096];
+        using MemoryStream message = new();
+        WebSocketReceiveResult result;
+        do
+        {
+            result = await socket.ReceiveAsync(buffer, ct);
+            Assert.Equal(WebSocketMessageType.Binary, result.MessageType);
+            message.Write(buffer, 0, result.Count);
+        }
+        while (!result.EndOfMessage);
+        return message.ToArray();
+    }
+
+    [Fact]
+    public async Task WebSocket_V2SubProtocol_SelectsBinaryUnencryptedHandshake()
+    {
+        var endpoint = TransportEndpoint.Allocate(TransportKind.WebSocketBinary);
+        await using var server = TransportServer.Start(endpoint, new LinkOptions
+        {
+            AllowEncryption = false,
+            ServerSecurityMode = NetLinkSecurityMode.RequireV2
+        });
+        using var cts = new CancellationTokenSource(Timeout);
+        using var raw = new ClientWebSocket();
+        raw.Options.AddSubProtocol("netlink-v2");
+        raw.Options.SetRequestHeader("User-Agent", "Mozilla/5.0 NetLinkRawTest");
+        await raw.ConnectAsync(new Uri($"ws://{endpoint.Host}:{endpoint.Port}/"), cts.Token);
+
+        Assert.Equal("netlink-v2", raw.SubProtocol);
+        byte[] guidBytes = await ReceiveBinaryAsync(raw, cts.Token);
+        Assert.Equal(16, guidBytes.Length);
+
+        byte[] handshakeBytes = await ReceiveBinaryAsync(raw, cts.Token);
+        using var helper = new NetLinkSocket("127.0.0.1", 0)
+        {
+            SecurityMode = NetLinkSecurityMode.Legacy
+        };
+        NetMessage handshake = NetMessage.InternalDeSerializeBinary(new ArraySegment<byte>(handshakeBytes), helper);
+        Assert.Equal("StartEncrypt", handshake.GetQuery());
+        Assert.Equal("2", handshake.GetHeader("protocolVersion"));
+        Assert.Equal("0", handshake.GetHeader("v2Encryption"));
+        Assert.False(handshake.IsQueryResponse);
+
+        NetMessage response = ((INetLink)helper).CreateQuery("StartEncrypt");
+        response.QueryId = handshake.QueryId;
+        response.IsQueryResponse = true;
+        response.Headers["protocolVersion"] = "2";
+        response.Headers["v2Encryption"] = "0";
+        byte[] responseBytes = response.InternalSerializeBinary(helper);
+        await raw.SendAsync(new ArraySegment<byte>(responseBytes), WebSocketMessageType.Binary, true, cts.Token);
+
+        var link = await server.WaitForLinkAsync(TimeSpan.FromSeconds(5));
+        await AsyncWait.WaitUntilAsync(
+            () => link.ProtocolVersion == 2,
+            TimeSpan.FromSeconds(5),
+            "unencrypted V2 WebSocket handshake");
+        Assert.False(link.IsAuthenticated);
+        raw.Abort();
+    }
 
     [Fact]
     public void DefaultSecurityMode_IsRequireV2()

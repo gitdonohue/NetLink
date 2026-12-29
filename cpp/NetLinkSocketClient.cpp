@@ -12,6 +12,7 @@
 #include <thread>
 #include <sstream>
 #include <random>
+#include <mutex>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -67,6 +68,11 @@ private:
 
     std::map<GUID128, std::promise<NetLinkMessage>, CompareGUID128> m_pendingMessages;
 
+    bool m_v2Plaintext = false;
+    uint64_t m_v2SendSequence = 0;
+    uint64_t m_v2ReceiveSequence = 0;
+    std::mutex m_sendMutex;
+
 public:
     NetLinkSocketClientImpl(NetLinkSocketClient& client)
         : m_client(client), m_socket(-1), m_listenThread(nullptr), m_connectThread(nullptr)
@@ -88,7 +94,10 @@ private:
     void StopConnect();
     void CloseSocket();
     bool InternalSendMessage(const NetLinkMessage& command, bool isQueryResponse, GUID128* guid);
-    void HandlePacket(istream& packetstream);
+    std::vector<std::byte> SerializeBaseMessage(const NetLinkMessage& message, bool isQueryResponse, GUID128* guid);
+    void ReadBaseMessage(istream& packetstream, NetLinkMessage& message, GUID128& guid, bool& isQueryResponse, bool& isValid);
+    bool HandlePacket(const std::vector<std::byte>& packet);
+    bool ReceiveV2Handshake();
     bool Send(void* buffer, int len);
     bool Receive(void* buffer, int len);
 };
@@ -117,6 +126,8 @@ std::future<NetLinkMessage> NetLinkSocketClient::SendQuery(const NetLinkMessage&
 
 void WriteByte(std::vector<std::byte>&, std::byte);
 std::byte ReadByte(std::istream&);
+void WriteUInt64BigEndian(std::vector<std::byte>&, uint64_t);
+uint64_t ReadUInt64BigEndian(std::istream&);
 void Write7BitEncodedInt(std::vector<std::byte>&, int);
 int Read7BitEncodedInt(std::istream&);
 void InsertDotNetString(std::vector<std::byte>&, const std::string&);
@@ -162,7 +173,11 @@ bool NetLinkSocketClientImpl::Connect(const char* server, int port)
 #endif
     m_bIsConnected = true;
 
-    Receive(&link_guid, 16);
+    if (!Receive(&link_guid, 16) || !ReceiveV2Handshake())
+    {
+        CloseSocket();
+        return false;
+    }
 
     StartListening();
 
@@ -296,11 +311,11 @@ void NetLinkSocketClientImpl::StartListening()
             {
                 int receiveSize;
                 if (!Receive(&receiveSize, 4)) break;
+                if (receiveSize <= 0 || receiveSize > 256 * 1024 * 1024) break;
 
                 std::vector<std::byte> receiveBuffer(receiveSize);
                 if (!Receive(receiveBuffer.data(), receiveSize)) break;
-                memstream receiveBufferStream(receiveBuffer.data(), receiveSize);
-                HandlePacket(receiveBufferStream);
+                if (!HandlePacket(receiveBuffer)) break;
             }
 
             this->m_bIsConnected = false;
@@ -328,12 +343,8 @@ void NetLinkSocketClientImpl::StopListening()
     }
 }
 
-void NetLinkSocketClientImpl::HandlePacket(istream& packetstream)
+void NetLinkSocketClientImpl::ReadBaseMessage(istream& packetstream, NetLinkMessage& m, GUID128& guid, bool& isQueryResponse, bool& isValid)
 {
-    NetLinkMessage m;
-
-    std::byte flags = ReadByte(packetstream);
-
     const int numHeaders = Read7BitEncodedInt(packetstream);
     for (int i = 0; i < numHeaders; ++i)
     {
@@ -343,48 +354,133 @@ void NetLinkSocketClientImpl::HandlePacket(istream& packetstream)
     }
 
     const int dataSize = Read7BitEncodedInt(packetstream);
+    if (dataSize < 0) throw std::runtime_error("Invalid data size");
     m.data.resize(dataSize);
     packetstream.read(reinterpret_cast<char*>(m.data.data()), m.data.size());
 
-    GUID128 guid;
     packetstream.read(reinterpret_cast<char*>(&guid), 16);
+    isQueryResponse = ReadByte(packetstream) != std::byte(0);
+    isValid = ReadByte(packetstream) != std::byte(0);
+    m.isSuccessful = isValid;
+}
 
-    const bool isQuery = guid._low != 0 || guid._high != 0;
-
-    const bool isQueryResponse = ReadByte(packetstream) != std::byte(0);
-    const bool isValid = ReadByte(packetstream) != std::byte(0);
-
-    if (isQueryResponse)
+bool NetLinkSocketClientImpl::HandlePacket(const std::vector<std::byte>& packet)
+{
+    try
     {
-        m.isSuccessful = isValid;
+        memstream packetstream(packet.data(), packet.size());
+        std::byte flagsByte = ReadByte(packetstream);
+        uint8_t flags = static_cast<uint8_t>(flagsByte);
 
-        // Find query in pending messages
-        auto it = m_pendingMessages.find(guid);
-        if (it != m_pendingMessages.end())
+        if ((flags & 0x10) != 0) // V2
         {
-            it->second.set_value(m);
-            m_pendingMessages.erase(it);
-        }
-    }
-    else if (isQuery)
-    {
-        if (m_client.QueryHandler)
-        {
-            const NetLinkMessage response = m_client.QueryHandler(m);
-            InternalSendMessage(response, true, &guid);
+            if ((flags & 0x20) != 0) return false; // Encryption is not supported by this client.
+            if ((flags & ~0x11) != 0) return false; // Only V2 and Compressed are valid here.
+            if (!m_v2Plaintext) return false;
+
+            uint64_t sequence = ReadUInt64BigEndian(packetstream);
+            if (sequence != m_v2ReceiveSequence) return false;
+            if ((flags & 0x01) != 0) return false; // Compression is not supported by this client.
+            m_v2ReceiveSequence++;
         }
         else
         {
-            NetLinkMessage response;
-            response.headers["error"] = "No query handler is set.";
-            InternalSendMessage(response, false, &guid);
+            if (m_v2Plaintext) return false; // Legacy frames are not accepted after V2 negotiation.
+            if (flags != 0) return false; // Legacy encryption/signing is not supported here.
         }
-    }
-    else // Command
-    {
-        if (m_client.CommandHandler) m_client.CommandHandler(m);
-    }
 
+        NetLinkMessage m;
+        GUID128 guid;
+        bool isQueryResponse = false;
+        bool isValid = false;
+        ReadBaseMessage(packetstream, m, guid, isQueryResponse, isValid);
+
+        const bool isQuery = guid._low != 0 || guid._high != 0;
+
+        if (isQueryResponse)
+        {
+            // Find query in pending messages
+            auto it = m_pendingMessages.find(guid);
+            if (it != m_pendingMessages.end())
+            {
+                it->second.set_value(m);
+                m_pendingMessages.erase(it);
+            }
+        }
+        else if (isQuery)
+        {
+            if (m_client.QueryHandler)
+            {
+                const NetLinkMessage response = m_client.QueryHandler(m);
+                InternalSendMessage(response, true, &guid);
+            }
+            else
+            {
+                NetLinkMessage response;
+                response.headers["error"] = "No query handler is set.";
+                InternalSendMessage(response, false, &guid);
+            }
+        }
+        else // Command
+        {
+            if (m_client.CommandHandler) m_client.CommandHandler(m);
+        }
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool NetLinkSocketClientImpl::ReceiveV2Handshake()
+{
+    int receiveSize = 0;
+    if (!Receive(&receiveSize, 4)) return false;
+    if (receiveSize <= 0 || receiveSize > 4 * 1024 * 1024) return false;
+
+    std::vector<std::byte> receiveBuffer(receiveSize);
+    if (!Receive(receiveBuffer.data(), receiveSize)) return false;
+
+    try
+    {
+        memstream packetstream(receiveBuffer.data(), receiveBuffer.size());
+        uint8_t flags = static_cast<uint8_t>(ReadByte(packetstream));
+        if (flags != 0) return false; // Unencrypted V2 handshake is a legacy-encoded message.
+
+        NetLinkMessage request;
+        GUID128 queryId;
+        bool isQueryResponse = false;
+        bool isValid = false;
+        ReadBaseMessage(packetstream, request, queryId, isQueryResponse, isValid);
+        if (isQueryResponse) return false;
+        if (queryId._low == 0 && queryId._high == 0) return false;
+
+        auto getHeader = [&](const char* name) -> std::string
+        {
+            auto it = request.headers.find(name);
+            return it == request.headers.end() ? std::string() : it->second;
+        };
+        if (getHeader("query") != "StartEncrypt") return false;
+        if (getHeader("protocolVersion") != "2") return false;
+        if (getHeader("v2Encryption") != "0") return false;
+
+        NetLinkMessage response;
+        response.headers["query"] = "StartEncrypt";
+        response.headers["protocolVersion"] = "2";
+        response.headers["v2Encryption"] = "0";
+        response.isSuccessful = true;
+        if (!InternalSendMessage(response, true, &queryId)) return false;
+
+        m_v2Plaintext = true;
+        m_v2SendSequence = 0;
+        m_v2ReceiveSequence = 0;
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 bool NetLinkSocketClientImpl::SendCommand(const std::string& command)
@@ -399,45 +495,67 @@ bool NetLinkSocketClientImpl::SendCommand(const NetLinkMessage& command)
     return InternalSendMessage(command, false, nullptr);
 }
 
-bool NetLinkSocketClientImpl::InternalSendMessage(const NetLinkMessage& message, bool isQueryResponse, GUID128* guid)
+std::vector<std::byte> NetLinkSocketClientImpl::SerializeBaseMessage(const NetLinkMessage& message, bool isQueryResponse, GUID128* guid)
 {
-    if (!m_bIsConnected) { return false; }
-
-    std::vector<std::byte> messageBuffer;
-    messageBuffer.reserve(1024);
-
-    messageBuffer.resize(static_cast<size_t>(4)); // Size will be set at the end
-
-    WriteByte(messageBuffer, static_cast<std::byte>(0)); // No flags
+    std::vector<std::byte> buffer;
+    buffer.reserve(1024);
 
     const int numHeaders = static_cast<int>(message.headers.size());
-    Write7BitEncodedInt(messageBuffer, numHeaders);
+    Write7BitEncodedInt(buffer, numHeaders);
     for (auto& item : message.headers)
     {
-        InsertDotNetString(messageBuffer, item.first);
-        InsertDotNetString(messageBuffer, item.second);
+        InsertDotNetString(buffer, item.first);
+        InsertDotNetString(buffer, item.second);
     }
 
-    Write7BitEncodedInt(messageBuffer, static_cast<int>(message.data.size()));
-    messageBuffer.insert(messageBuffer.end(), (std::byte*)message.data.data(), (std::byte*)message.data.data() + message.data.size());
+    Write7BitEncodedInt(buffer, static_cast<int>(message.data.size()));
+    if (!message.data.empty())
+    {
+        buffer.insert(buffer.end(), message.data.begin(), message.data.end());
+    }
 
     if (guid != nullptr)
     {
-        messageBuffer.insert(messageBuffer.end(), (std::byte*)guid, ((std::byte*)guid) + 16);
+        buffer.insert(buffer.end(), (std::byte*)guid, ((std::byte*)guid) + 16);
     }
     else
     {
-        messageBuffer.insert(messageBuffer.end(), 16, std::byte(0));
+        buffer.insert(buffer.end(), 16, std::byte(0));
     }
 
-    WriteByte(messageBuffer, static_cast<std::byte>(isQueryResponse));
-    WriteByte(messageBuffer, static_cast<std::byte>(message.isSuccessful));
+    WriteByte(buffer, static_cast<std::byte>(isQueryResponse));
+    WriteByte(buffer, static_cast<std::byte>(message.isSuccessful));
+    return buffer;
+}
 
-    // Send message to server
-    const int len = static_cast<int>(messageBuffer.size()) - 4;
-    memcpy(messageBuffer.data(), &len, 4);
+bool NetLinkSocketClientImpl::InternalSendMessage(const NetLinkMessage& message, bool isQueryResponse, GUID128* guid)
+{
+    std::lock_guard<std::mutex> lock(m_sendMutex);
+    if (!m_bIsConnected) { return false; }
 
-    if (!Send(messageBuffer.data(), static_cast<int>(messageBuffer.size())))
+    std::vector<std::byte> baseMessage = SerializeBaseMessage(message, isQueryResponse, guid);
+    std::vector<std::byte> packet;
+    packet.reserve(1 + 8 + baseMessage.size());
+
+    if (m_v2Plaintext)
+    {
+        WriteByte(packet, static_cast<std::byte>(0x10)); // V2, unencrypted, uncompressed
+        WriteUInt64BigEndian(packet, m_v2SendSequence++);
+    }
+    else
+    {
+        WriteByte(packet, static_cast<std::byte>(0));
+    }
+    packet.insert(packet.end(), baseMessage.begin(), baseMessage.end());
+
+    std::vector<std::byte> frame;
+    frame.reserve(4 + packet.size());
+    frame.resize(4);
+    const int len = static_cast<int>(packet.size());
+    memcpy(frame.data(), &len, 4);
+    frame.insert(frame.end(), packet.begin(), packet.end());
+
+    if (!Send(frame.data(), static_cast<int>(frame.size())))
     {
         m_bIsConnected = false;
         m_listenThreadShouldStop = true;
@@ -477,6 +595,24 @@ std::byte ReadByte(std::istream& istream)
     std::byte b;
     istream.read(reinterpret_cast<char*>(&b), 1);
     return b;
+}
+
+void WriteUInt64BigEndian(std::vector<std::byte>& buffer, uint64_t value)
+{
+    for (int shift = 56; shift >= 0; shift -= 8)
+    {
+        WriteByte(buffer, static_cast<std::byte>((value >> shift) & 0xFF));
+    }
+}
+
+uint64_t ReadUInt64BigEndian(std::istream& istream)
+{
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        value = (value << 8) | static_cast<uint8_t>(ReadByte(istream));
+    }
+    return value;
 }
 
 void Write7BitEncodedInt(std::vector<std::byte>& buffer, int val)

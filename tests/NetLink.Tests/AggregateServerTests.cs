@@ -1,3 +1,4 @@
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
 using NetLink.Tests.Infrastructure;
 using Xunit;
@@ -7,6 +8,69 @@ namespace NetLink.Tests;
 public class AggregateServerTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
+
+    private static void AssertSettings(
+        INetLinkServer server,
+        X509Certificate2? certificate,
+        bool allowEncryption,
+        bool allowOutgoingCompression)
+    {
+        Assert.Same(certificate, server.GetType().GetProperty(nameof(NetLinkAggregateServer.Certificate))!.GetValue(server));
+        Assert.Equal(allowEncryption, server.GetType().GetProperty(nameof(NetLinkAggregateServer.AllowEncryption))!.GetValue(server));
+        Assert.Equal(allowOutgoingCompression, server.GetType().GetProperty(nameof(NetLinkAggregateServer.AllowOutgoingCompression))!.GetValue(server));
+    }
+
+    [Fact]
+    public void AggregateServer_UnspecifiedSettingsPreserveInnerServerConfiguration()
+    {
+        using var certificate = TestCertificate.Create("NetLinkAggregateDefaults");
+        var servers = new INetLinkServer[]
+        {
+            new NetLinkSocketServer(0, "127.0.0.1")
+            {
+                Certificate = certificate,
+                AllowEncryption = false,
+                AllowOutgoingCompression = false
+            },
+            new NetLinkNamedPipeServer("NetLinkTests_AggregateDefaults")
+            {
+                Certificate = certificate,
+                AllowEncryption = false,
+                AllowOutgoingCompression = false
+            },
+            new NetLinkWebsocketServer(0, "localhost")
+            {
+                Certificate = certificate,
+                AllowEncryption = false,
+                AllowOutgoingCompression = false
+            }
+        };
+
+        using var aggregate = new NetLinkAggregateServer(servers);
+
+        Assert.All(servers, server => AssertSettings(server, certificate, allowEncryption: false, allowOutgoingCompression: false));
+    }
+
+    [Fact]
+    public void AggregateServer_ExplicitSettingsAreForwarded()
+    {
+        using var certificate = TestCertificate.Create("NetLinkAggregateOverrides");
+        var servers = new INetLinkServer[]
+        {
+            new NetLinkSocketServer(0, "127.0.0.1") { Certificate = certificate },
+            new NetLinkNamedPipeServer("NetLinkTests_AggregateOverrides") { Certificate = certificate },
+            new NetLinkWebsocketServer(0, "localhost") { Certificate = certificate }
+        };
+
+        using var aggregate = new NetLinkAggregateServer(servers)
+        {
+            Certificate = null,
+            AllowEncryption = false,
+            AllowOutgoingCompression = false
+        };
+
+        Assert.All(servers, server => AssertSettings(server, certificate: null, allowEncryption: false, allowOutgoingCompression: false));
+    }
 
     [Fact]
     public async Task AggregateServer_HostsMultipleTransports_AndRoutesPerLink()

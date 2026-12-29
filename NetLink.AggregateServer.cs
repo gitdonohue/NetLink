@@ -4,9 +4,46 @@ namespace NetLink;
 
 public sealed class NetLinkAggregateServer : INetLinkServer
 {
-    public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get;  init; } = null;
-    public bool AllowEncryption { get; init; } = true;
-    public bool AllowOutgoingCompression { get; init; } = true;
+    private System.Security.Cryptography.X509Certificates.X509Certificate2? certificate;
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate
+    {
+        get => certificate;
+        init
+        {
+            certificate = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(Certificate), value); }
+        }
+    }
+
+    private bool allowEncryption = true;
+    public bool AllowEncryption
+    {
+        get => allowEncryption;
+        init
+        {
+            allowEncryption = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(AllowEncryption), value); }
+        }
+    }
+
+    private bool allowOutgoingCompression = true;
+    public bool AllowOutgoingCompression
+    {
+        get => allowOutgoingCompression;
+        init
+        {
+            allowOutgoingCompression = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(AllowOutgoingCompression), value); }
+        }
+    }
+
+    private static void SetServerSetting(INetLinkServer server, string propertyName, object? value)
+    {
+        // INetLinkServer exposes init-only settings so existing implementations remain
+        // compatible. Aggregate initializers run after child construction, so apply the
+        // explicit override through that same public setter at runtime.
+        typeof(INetLinkServer).GetProperty(propertyName)!.SetValue(server, value);
+    }
 
     public event Action<INetLink>? LinkEstablished;
     public event Action<INetLink>? LinkTerminated;

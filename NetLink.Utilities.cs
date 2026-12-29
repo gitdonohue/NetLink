@@ -11,39 +11,40 @@ public static partial class Utilities
 
     public static async Task<T?> WithCancellationToken<T>(this Task<T> source, CancellationToken cancellationToken)
     {
-        var cancellationTask = new TaskCompletionSource<bool>();
-        cancellationToken.Register(() => cancellationTask.SetCanceled());
+        var cancellationTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration registration =
+            cancellationToken.Register(() => cancellationTask.TrySetCanceled(cancellationToken));
 
         _ = await Task.WhenAny(source, cancellationTask.Task);
 
         if (cancellationToken.IsCancellationRequested)
             return default;
-        return source.Result;
+        return await source;
     }
 
     public static byte[] ToArray(ArraySegment<byte> s) => new ReadOnlySpan<byte>(s.Array, s.Offset, s.Count).ToArray();
 
     public static IEnumerable<ArraySegment<byte>> EnumerateChunks(ArraySegment<byte> data, int chunkSize)
     {
-        if (data.Count <= chunkSize) yield return data;
-        else
+        if (chunkSize <= 0)
         {
-            byte[] dataBuffer = data.Array!;
-            int totalLength = dataBuffer.Length;
-            int offset = data.Offset;
-            while (true)
-            {
-                if ((offset + chunkSize) >= totalLength)
-                {
-                    yield return new ArraySegment<byte>(dataBuffer, offset, totalLength - offset);
-                    break;
-                }
-                else
-                {
-                    yield return new ArraySegment<byte>(dataBuffer, offset, chunkSize);
-                }
-                offset += chunkSize;
-            }
+            throw new ArgumentOutOfRangeException(nameof(chunkSize), "Chunk size must be positive.");
+        }
+
+        if (data.Count <= chunkSize)
+        {
+            yield return data;
+            yield break;
+        }
+
+        byte[] dataBuffer = data.Array!;
+        int end = data.Offset + data.Count;
+        int offset = data.Offset;
+        while (offset < end)
+        {
+            int count = Math.Min(chunkSize, end - offset);
+            yield return new ArraySegment<byte>(dataBuffer, offset, count);
+            offset += count;
         }
     }
 
@@ -71,8 +72,15 @@ public static partial class Utilities
     internal static string ReadUtf8String(this BinaryReader reader)
     {
         int len = reader.Read7BitEncodedInt();
-        byte[] buffer = new byte[len];
-        reader.Read(buffer, 0, len);
+        if (len < 0)
+        {
+            throw new InvalidDataException("Invalid UTF-8 string length.");
+        }
+        byte[] buffer = reader.ReadBytes(len);
+        if (buffer.Length != len)
+        {
+            throw new EndOfStreamException("Unexpected end of stream while reading a UTF-8 string.");
+        }
         return System.Text.Encoding.UTF8.GetString(buffer);
     }
 
@@ -100,7 +108,12 @@ public static partial class Utilities
         {
             var semaphoreAutoReleaseLock = new SemaphoreLock(semaphore, debugName);
             await semaphoreAutoReleaseLock.WaitAsync(ct);
-            if (ct.IsCancellationRequested) throw new OperationCanceledException();
+            if (ct.IsCancellationRequested)
+            {
+                // The semaphore was acquired before cancellation was observed; release it before throwing.
+                semaphoreAutoReleaseLock.Dispose();
+                throw new OperationCanceledException(ct);
+            }
             return semaphoreAutoReleaseLock;
         }
 

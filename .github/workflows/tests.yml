@@ -1,0 +1,23 @@
+name: Tests
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore tests/NetLink.Tests/NetLink.Tests.csproj
+
+      - name: Run tests
+        run: dotnet test tests/NetLink.Tests/NetLink.Tests.csproj -c Release --no-restore -p:GeneratePackageOnBuild=false --logger "console;verbosity=normal"

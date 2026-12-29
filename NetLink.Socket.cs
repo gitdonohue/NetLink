@@ -38,8 +38,6 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
 
     private NetworkStream? NetworkStream { get; set; }
 
-    private readonly CancellationTokenSource streamDisconnectedTokenSource = new();
-
     internal NetLinkSocket(NetworkStream stream, Guid id, X509Certificate2? certificate)
         : base(certificate)
     {
@@ -49,8 +47,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
 
     public void Dispose()
     {
-        NetworkStream?.Close();
-        NetworkStream = null;
+        CloseStream();
     }
 
     public override string ToString() => Id.ToString();
@@ -59,6 +56,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
     {
         NetworkStream?.Close();
         NetworkStream = null;
+        CancelDisconnectedToken();
     }
 
 	public async Task ConnectAndProcess(CancellationToken ct)
@@ -77,7 +75,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
 
             while (!ct.IsCancellationRequested)
             {
-                CancellationTokenSource tcts = new();
+                using CancellationTokenSource tcts = new();
                 tcts.CancelAfter(2000);
                 using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(tcts.Token, ct);
                 try
@@ -85,15 +83,20 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
                     await clientSocket.ConnectAsync(endPoint, linkedCts.Token);
                     break;
                 }
-                catch (TaskCanceledException)
-                {
-                    if (ct.IsCancellationRequested) throw;
-                }
                 catch (OperationCanceledException)
                 {
-                    // Try again...
+                    if (ct.IsCancellationRequested) throw;
+                    // Timed out; retry with a fresh socket.
+                    clientSocket.Dispose();
                     clientSocket = new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
                 }
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                clientSocket.Dispose();
+                Trace("connection attempt cancelled.");
+                return;
             }
 
             Trace($"Server sending session GUID...");
@@ -107,7 +110,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
             //OnConnected?.Invoke(this, EventArgs.Empty);
             _ = Task.Run(() => OnConnected?.Invoke(this, EventArgs.Empty));
 
-            var clientStream = new NetworkStream(clientSocket);
+            var clientStream = new NetworkStream(clientSocket, ownsSocket: true);
 
             NetworkStream = clientStream;
 
@@ -125,7 +128,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
             //OnDisconnected?.Invoke(this, EventArgs.Empty);
             _ = Task.Run(() => OnDisconnected?.Invoke(this, EventArgs.Empty));
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException)
         {
             Trace("connection attempt cancelled.");
             return;
@@ -136,46 +139,76 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
     {
         if (NetworkStream == null) throw new InvalidOperationException("No input stream set.");
 
-        while (!ct.IsCancellationRequested && IsConnected)
+        try
         {
-            byte[]? packet;
-            try
+            while (!ct.IsCancellationRequested && IsConnected)
             {
-                //Trace($"{Role} Waiting for ReceivePacket...");
-                packet = await ReceivePacket(NetworkStream, ct);
-            }
-            catch (TaskCanceledException)
-            {
-                CloseStream();
-                continue;
-            }
-            catch (EndOfStreamException)
-            {
-                CloseStream();
-                continue;
-            }
+                byte[]? packet;
+                try
+                {
+                    //Trace($"{Role} Waiting for ReceivePacket...");
+                    packet = await ReceivePacket(NetworkStream, ct);
+                }
+                catch (TaskCanceledException)
+                {
+                    CloseStream();
+                    continue;
+                }
+                catch (EndOfStreamException)
+                {
+                    CloseStream();
+                    continue;
+                }
 
-            if (packet != null && packet.Length > 0)
-            {
-                NetMessage message = NetMessage.InternalDeSerializeBinary(packet, this);
-                _ = Task.Run(async () => await HandleMessageReception(message, ct));
-            }
-            else
-            {
-                Trace($"{Role} Empty packet received.");
-                await Task.Delay(1000, ct); // to avoid spam
+                if (packet != null && packet.Length > 0)
+                {
+                    NetMessage message;
+                    try
+                    {
+                        message = NetMessage.InternalDeSerializeBinary(packet, this);
+                    }
+                    catch (Exception e)
+                    {
+                        Trace($"{Role} Invalid packet received: {e.Message}");
+                        CloseStream();
+                        continue;
+                    }
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await HandleMessageReception(message, ct);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        catch (Exception e)
+                        {
+                            Trace($"{Role} Message handling failed: {e.Message}");
+                        }
+                    });
+                }
+                else
+                {
+                    Trace($"{Role} Empty packet received.");
+                    await Task.Delay(1000, ct); // to avoid spam
+                }
             }
         }
-
-        Trace($"{Role} Read task stopped.");
+        finally
+        {
+            CancelDisconnectedToken();
+            Trace($"{Role} Read task stopped.");
+        }
     }
 
-    //SemaphoreSlim writeLock = new(1);
+    private readonly SemaphoreSlim writeLock = new(1);
 
     private async Task<bool> WritePacket(Stream outputStream, ArraySegment<byte> data, CancellationToken ct)
     {
         //Trace($"{Role} Packet sending ({data.Count})...");
-        //using (await SemaphoreLock.AcquireLockAsync(writeLock, ct))
+        using (await SemaphoreLock.AcquireLockAsync(writeLock, ct))
         {
             try
             {
@@ -184,7 +217,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
                 Trace($"{Role} Packet sent ({data.Count})");
                 return true;
             }
-            catch (IOException)
+            catch (Exception e) when (e is IOException || e is ObjectDisposedException)
             {
                 Trace($"{Role} Stream write failed.");
                 CloseStream();
@@ -202,20 +235,24 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
         try
         {
             byte[] buffer = new byte[4];
-            int readLength = await inputStream.ReadAsync(buffer, 0, 4, ct);
-            if (readLength == 0) throw new EndOfStreamException("Peer disconnected");
+            int headerOffset = 0;
+            while (headerOffset < 4)
+            {
+                int readLength = await inputStream.ReadAsync(buffer.AsMemory(headerOffset, 4 - headerOffset), ct);
+                if (readLength == 0) throw new EndOfStreamException("Peer disconnected");
+                headerOffset += readLength;
+            }
 
             int len = BitConverter.ToInt32(buffer, 0);
             buffer = new byte[len];
             //Trace($"{Role} Packet receiving ({len})...");
             int offset = 0;
             if (len == 0) throw new NotImplementedException();
-            while (!ct.IsCancellationRequested && offset < len)
+            while (offset < len)
             {
-                int readLen = await inputStream.ReadAsync(buffer, offset, len - offset, ct);
+                int readLen = await inputStream.ReadAsync(buffer.AsMemory(offset, len - offset), ct);
                 if (readLen == 0) throw new EndOfStreamException("Peer disconnected");
 
-                inputStream.Flush();
                 ms.Write(buffer, offset, readLen);
                 offset += readLen;
             }
@@ -263,8 +300,9 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
         {
             if (IsConnected)
             {
+                CancellationToken disconnectToken = DisconnectedToken;
                 using CancellationTokenSource linkedCts =
-                    CancellationTokenSource.CreateLinkedTokenSource(streamDisconnectedTokenSource.Token, ct);
+                    CancellationTokenSource.CreateLinkedTokenSource(disconnectToken, ct);
                 using SemaphoreSlim requestSemaphore = new(0);
                 // Register the semaphore BEFORE sending the query
                 if (!PendingRequests.TryAdd(query.QueryId, requestSemaphore))
@@ -287,7 +325,8 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
                 catch (OperationCanceledException)
                 {
                     PendingRequests.TryRemove(query.QueryId, out _); // Clean up
-                    return INetLink.CreateResponse(query, false, "Cancelled");
+                    bool disconnected = !ct.IsCancellationRequested && disconnectToken.IsCancellationRequested;
+                    return INetLink.CreateResponse(query, false, disconnected ? "Disconnected" : "Cancelled");
                 }
                 catch (InvalidOperationException e)
                 {
@@ -323,87 +362,175 @@ public sealed class NetLinkSocketServer : INetLinkServer
     public Func<INetLink, NetMessage, CancellationToken, Task>? CommandHandler { get; set; }
     public Func<INetLink, NetMessage, CancellationToken, Task<NetMessage>>? QueryHandler { get; set; }
 
+    private readonly CancellationTokenSource disposeTokenSource = new();
+    private readonly object listenerGate = new();
+    private readonly object linksGate = new();
+    private TcpListener? listener;
+
     public void Dispose()
     {
+        disposeTokenSource.Cancel();
+        TcpListener? activeListener;
+        lock (listenerGate)
+        {
+            activeListener = listener;
+            listener = null;
+        }
+        try
+        {
+            activeListener?.Stop();
+        }
+        catch (SocketException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private HashSet<INetLink> ActiveLinks { get; set; } = new();
-    public IEnumerable<INetLink> GetLinks() => ActiveLinks.ToList(); // Copy so that new links can be created while iterating
+    public IEnumerable<INetLink> GetLinks()
+    {
+        lock (linksGate)
+        {
+            return ActiveLinks.ToList();
+        }
+    }
 
     public async Task Run(CancellationToken ct)
     {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, disposeTokenSource.Token);
+        CancellationToken token = linkedCts.Token;
+
         var serverSocket = new TcpListener(Endpoint!);
+        lock (listenerGate)
+        {
+            listener = serverSocket;
+        }
         serverSocket.Start();
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            Trace($"Server Waiting for client connection on socket: {Server} ({Endpoint})...");
-
-            TcpClient? client;
-            try
+            while (!token.IsCancellationRequested)
             {
-                client = await serverSocket.AcceptTcpClientAsync(ct);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-                
-            if (client == null)
-            {
-                Trace("Server terminated.");
-                return;
-            }
-                
-            Trace("Server received client connection.");
+                Trace($"Server Waiting for client connection on socket: {Server} ({Endpoint})...");
 
-            // Create a new pipe for this client link
-            Guid link_guid = Guid.NewGuid();
-                
-            NetworkStream clientStream = client.GetStream();
-
-            // Send new link guid to client on primary pipe
-            await clientStream.WriteAsync(link_guid.ToByteArray(), ct);
-
-            var linkListenTask = async () =>
-            {
+                TcpClient? client;
                 try
                 {
-					NetLinkSocket link = new NetLinkSocket(clientStream, link_guid, Certificate) { AllowCompression = this.AllowOutgoingCompression, AllowEncryption = this.AllowEncryption };
-                    string remote = client.Client.RemoteEndPoint?.ToString() ?? string.Empty;
-                    link.SetProperty("remote", remote);
-						ActiveLinks.Add(link);
-
-                    await link.InternalOnLinkEstablished(ct);
-
-                    link.CommandHandler = this.CommandHandler;
-                    link.QueryHandler = this.QueryHandler;
-                    LinkEstablished?.Invoke(link);
-
-                    try
-                    {
-                        await link.Listen(ct);
-                    }
-                    catch (Exception e)
-                    {
-                        Trace($"Link listener error: {e.Message}");
-                        //throw;
-                    }
-
-                    ActiveLinks.Remove(link);
-                    LinkTerminated?.Invoke(link);
+                    client = await serverSocket.AcceptTcpClientAsync(token);
                 }
-                finally
+                catch (OperationCanceledException)
                 {
-                    //linkPipeOutgoing.Dispose();
-                    //linkPipeIncomming.Dispose();
-                    //clientStream.Dispose();
-                    client.Dispose();
+                    return;
                 }
-            };
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+                catch (SocketException) when (token.IsCancellationRequested)
+                {
+                    return;
+                }
 
-            //await linkListenTask();    
-            await Task.Factory.StartNew(() => linkListenTask(), creationOptions: TaskCreationOptions.AttachedToParent);
+                if (client == null)
+                {
+                    Trace("Server terminated.");
+                    return;
+                }
+
+                Trace("Server received client connection.");
+
+                // Create a new pipe for this client link
+                Guid link_guid = Guid.NewGuid();
+
+                try
+                {
+                    NetworkStream clientStream = client.GetStream();
+
+                    // Send new link guid to client on primary pipe
+                    await clientStream.WriteAsync(link_guid.ToByteArray(), token);
+
+                    _ = HandleClientAsync(client, clientStream, link_guid, token);
+                }
+                catch (Exception e) when (e is IOException || e is SocketException || e is ObjectDisposedException || e is OperationCanceledException)
+                {
+                    Trace($"Server failed to initialize client connection: {e.Message}");
+                    client.Dispose();
+                    if (token.IsCancellationRequested) return;
+                }
+            }
+        }
+        finally
+        {
+            lock (listenerGate)
+            {
+                if (ReferenceEquals(listener, serverSocket)) listener = null;
+            }
+            try
+            {
+                serverSocket.Stop();
+            }
+            catch (SocketException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client, NetworkStream clientStream, Guid linkGuid, CancellationToken ct)
+    {
+        NetLinkSocket? link = null;
+        bool linkAdded = false;
+        bool linkEstablished = false;
+        try
+        {
+            link = new NetLinkSocket(clientStream, linkGuid, Certificate)
+            {
+                AllowCompression = this.AllowOutgoingCompression,
+                AllowEncryption = this.AllowEncryption
+            };
+            string remote = client.Client.RemoteEndPoint?.ToString() ?? string.Empty;
+            link.SetProperty("remote", remote);
+            lock (linksGate)
+            {
+                ActiveLinks.Add(link);
+            }
+            linkAdded = true;
+
+            await link.InternalOnLinkEstablished(ct);
+
+            link.CommandHandler = this.CommandHandler;
+            link.QueryHandler = this.QueryHandler;
+            LinkEstablished?.Invoke(link);
+            linkEstablished = true;
+
+            await link.Listen(ct);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            Trace($"Link listener error: {e.Message}");
+        }
+        finally
+        {
+            if (linkAdded && link != null)
+            {
+                lock (linksGate)
+                {
+                    ActiveLinks.Remove(link);
+                }
+            }
+            if (linkEstablished && link != null)
+            {
+                LinkTerminated?.Invoke(link);
+            }
+            link?.Dispose();
+            client.Dispose();
         }
     }
 }

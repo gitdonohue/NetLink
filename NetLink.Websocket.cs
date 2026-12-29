@@ -25,7 +25,6 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
     private int ServerPort { get; init; }
 
     private WebSocket? websocket;
-    private readonly CancellationTokenSource websocketDisconnectedTokenSource = new();
 
     private Guid LinkGuid { get; set; }
 
@@ -87,13 +86,21 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
                 {
                     throw new Exception($"Error connecting to websocket: {e.Message}");
                 }
-                catch (TaskCanceledException)
+                catch (OperationCanceledException)
                 {
                     if (ct.IsCancellationRequested) throw;
                     clientWebSocket.Abort();
                     clientWebSocket = new();
                     websocket = clientWebSocket;
                 }
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                clientWebSocket.Dispose();
+                websocket = null;
+                Trace("connection attempt cancelled.");
+                return;
             }
 
             // First 16 bytes received from the server are the link guid
@@ -113,7 +120,7 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
                 return;
             }
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException)
         {
             Trace("connection attempt cancelled.");
             return;
@@ -133,54 +140,100 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
     internal async Task Listen(CancellationToken ct)
     {
         var receiveBuffer = new byte[4096];
-        while (!ct.IsCancellationRequested)
+        try
         {
-            if (!IsConnected)
+            while (!ct.IsCancellationRequested)
             {
-                Trace("Socket not connected.");
-                break;
-            }
+                if (!IsConnected)
+                {
+                    Trace("Socket not connected.");
+                    break;
+                }
 
-            if (websocket == null) throw new InvalidOperationException();
+                if (websocket == null) throw new InvalidOperationException();
 
-            WebSocketReceiveResult? result;
-            try
-            {
-                result = await websocket.ReceiveAsync(receiveBuffer, ct);
-            }
-            catch (WebSocketException e)
-            {
-                Trace($"Listening stopped: {e.Message}");
-                return;
-            }
-            catch (Exception e) when (e is OperationCanceledException || e is TaskCanceledException)
-            {    
-                Trace("Listening cancelled.");
-                return;
-            }
-            if (result == null) return;
+                using var messageStream = new MemoryStream();
+                WebSocketMessageType messageType = WebSocketMessageType.Binary;
+                try
+                {
+                    while (true)
+                    {
+                        WebSocketReceiveResult result = await websocket.ReceiveAsync(receiveBuffer, ct);
+                        if (result.MessageType == WebSocketMessageType.Close)
+                        {
+                            Trace("Close message received.");
+                            if (websocket.State == WebSocketState.CloseReceived)
+                            {
+                                await websocket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
+                            }
+                            return;
+                        }
 
-            if (result.MessageType == WebSocketMessageType.Close)
-            {
-                Trace("Close message received.");
-                await websocket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
-                break;
+                        messageType = result.MessageType;
+                        if (result.Count > 0)
+                        {
+                            messageStream.Write(receiveBuffer, 0, result.Count);
+                        }
+                        if (result.EndOfMessage)
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch (WebSocketException e)
+                {
+                    Trace($"Listening stopped: {e.Message}");
+                    return;
+                }
+                catch (Exception e) when (e is OperationCanceledException || e is TaskCanceledException)
+                {
+                    Trace("Listening cancelled.");
+                    return;
+                }
+
+                if (messageStream.Length == 0)
+                {
+                    Trace("Empty websocket message received.");
+                    continue;
+                }
+
+                NetMessage message;
+                try
+                {
+                    var messageData = new ArraySegment<byte>(messageStream.GetBuffer(), 0, (int)messageStream.Length);
+                    message = DeSerialize(messageData, messageType);
+                }
+                catch (Exception e)
+                {
+                    Trace($"Invalid websocket message received: {e.Message}");
+                    return;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await HandleMessageReception(message, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception e)
+                    {
+                        Trace($"{Role} Message handling failed: {e.Message}");
+                    }
+                });
             }
-            else if (result.Count > 0)
-            {
-                var messageData = new ArraySegment<byte>(receiveBuffer, 0, result.Count);
-                NetMessage message = DeSerialize(messageData, result.MessageType);
-                _ = Task.Run(async () => await HandleMessageReception(message, ct));
-            }
-            else
-            {
-                throw new NotImplementedException();
-            }
+        }
+        finally
+        {
+            CancelDisconnectedToken();
         }
     }
 
     public void Dispose()
     {
+        CancelDisconnectedToken();
         websocket?.Dispose();
         websocket = null;
     }
@@ -193,9 +246,25 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
         {
             using (await SemaphoreLock.AcquireLockAsync(sendSemaphore, ct))
             {
-                WebSocketMessageType messageType = (Encoding == EncodingType.Binary) ? WebSocketMessageType.Binary : WebSocketMessageType.Text;
-                await websocket.SendAsync(data, messageType, messageFlags: WebSocketMessageFlags.EndOfMessage, ct);
-                return true;
+                try
+                {
+                    if (websocket == null || websocket.State != WebSocketState.Open)
+                    {
+                        return false;
+                    }
+                    WebSocketMessageType messageType = (Encoding == EncodingType.Binary) ? WebSocketMessageType.Binary : WebSocketMessageType.Text;
+                    await websocket.SendAsync(data, messageType, messageFlags: WebSocketMessageFlags.EndOfMessage, ct);
+                    return true;
+                }
+                catch (WebSocketException e)
+                {
+                    Trace($"{Role} Websocket send failed: {e.Message}");
+                    return false;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
             }
         }
         return false;
@@ -252,8 +321,9 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
         Trace($"{Role} Sending query: {query}");
         if (IsConnected)
         {
+            CancellationToken disconnectToken = DisconnectedToken;
             using CancellationTokenSource linkedCts =
-                CancellationTokenSource.CreateLinkedTokenSource(websocketDisconnectedTokenSource.Token, ct);
+                CancellationTokenSource.CreateLinkedTokenSource(disconnectToken, ct);
             using SemaphoreSlim requestSemaphore = new(0);
             // Register the semaphore BEFORE sending the query
             if (!PendingRequests.TryAdd(query.QueryId, requestSemaphore))
@@ -276,7 +346,8 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
             catch (OperationCanceledException)
             {
                 PendingRequests.TryRemove(query.QueryId, out _); // Clean up
-                return INetLink.CreateResponse(query, false, "Cancelled");
+                bool disconnected = !ct.IsCancellationRequested && disconnectToken.IsCancellationRequested;
+                return INetLink.CreateResponse(query, false, disconnected ? "Disconnected" : "Cancelled");
             }
             catch (InvalidOperationException e)
             {
@@ -309,22 +380,50 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
     public string ServerName { get; init; }
     private int Port { get; init; }
 
+    private readonly CancellationTokenSource disposeTokenSource = new();
+    private readonly object listenerGate = new();
+    private readonly object linksGate = new();
     private HttpListener? httpListener;
     private HashSet<INetLink> ActiveLinks { get; set; } = new();
-    public IEnumerable<INetLink> GetLinks() => ActiveLinks.ToList(); // Copy so that new links can be created while iterating;
+    public IEnumerable<INetLink> GetLinks()
+    {
+        lock (linksGate)
+        {
+            return ActiveLinks.ToList();
+        }
+    }
 
     private bool Verbose => INetLink.Verbose;
 
     public void Dispose()
     {
-        httpListener?.Close();
-        httpListener = null;
+        disposeTokenSource.Cancel();
+        HttpListener? listener;
+        lock (listenerGate)
+        {
+            listener = httpListener;
+            httpListener = null;
+        }
+        try
+        {
+            listener?.Close();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     public async Task Run(CancellationToken ct)
     {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, disposeTokenSource.Token);
+        CancellationToken token = linkedCts.Token;
+
         //Trace($"Websocket server starting on {Address}...");
-        httpListener = new();
+        var listener = new HttpListener();
+        lock (listenerGate)
+        {
+            httpListener = listener;
+        }
 
         string serverName = ServerName;
         if (serverName == "auto")
@@ -333,71 +432,121 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
         }
 
         string address = $"{serverName}:{Port}";
-        httpListener.Prefixes.Add($"http://{address}/");
+        listener.Prefixes.Add($"http://{address}/");
         try
         {
-            httpListener.Start();
+            listener.Start();
         }
         catch (HttpListenerException e)
         {
             Trace($"Could not start websocket server on {address}: {e.Message}");
+            lock (listenerGate)
+            {
+                if (ReferenceEquals(httpListener, listener)) httpListener = null;
+            }
+            try { listener.Close(); } catch (ObjectDisposedException) { }
             return;
         }
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            // Wait for connection
-            Trace($"Server waiting for client connection on websocket: {ServerName} ({address})...");
-            HttpListenerContext? context = await httpListener.GetContextAsync().WithCancellationToken(ct);
-            if (context is null) return;
-
-            var linkListenTask = async () =>
+            while (!token.IsCancellationRequested)
             {
-                Trace($"Client connected from : {context.Request.UserHostName} ({context.Request.RemoteEndPoint})");
+                // Wait for connection
+                Trace($"Server waiting for client connection on websocket: {ServerName} ({address})...");
+                HttpListenerContext? context = await listener.GetContextAsync().WithCancellationToken(token);
+                if (context is null) return;
 
-                if (context.Request.IsWebSocketRequest)
-                {
-                    HttpListenerWebSocketContext? webSocketContext =
-                        await context.AcceptWebSocketAsync(subProtocol: null).WithCancellationToken(ct);
+                _ = HandleClientAsync(context, token);
+            }
+        }
+        finally
+        {
+            lock (listenerGate)
+            {
+                if (ReferenceEquals(httpListener, listener)) httpListener = null;
+            }
+            try { listener.Close(); } catch (ObjectDisposedException) { }
+        }
+    }
 
-                    if (webSocketContext is null) throw new InvalidOperationException("webSocketContext error");
+    private async Task HandleClientAsync(HttpListenerContext context, CancellationToken ct)
+    {
+        NetLinkWebsocket? link = null;
+        bool linkAdded = false;
+        bool linkEstablished = false;
+        try
+        {
+            Trace($"Client connected from : {context.Request.UserHostName} ({context.Request.RemoteEndPoint})");
 
-                    byte[] socketKey = Convert.FromBase64String(webSocketContext.SecWebSocketKey);
-                    Guid socketGuid = new Guid(socketKey);
+            if (!context.Request.IsWebSocketRequest)
+            {
+                Trace($"Error: not a websocket request.");
+                context.Response.Abort();
+                return;
+            }
 
-                    NetLinkWebsocket.EncodingType encoding = NetLinkWebsocket.EncodingType.Binary;
+            HttpListenerWebSocketContext? webSocketContext =
+                await context.AcceptWebSocketAsync(subProtocol: null).WithCancellationToken(ct);
 
-                    bool useTextEncoding = webSocketContext.Headers.AllKeys.Contains("User-Agent");
-                    if (useTextEncoding)
-                    {
-                        encoding = NetLinkWebsocket.EncodingType.Text;
-                    }
+            if (webSocketContext is null) throw new InvalidOperationException("webSocketContext error");
 
-                    WebSocket webSocket = webSocketContext.WebSocket;
-                    var link = new NetLinkWebsocket(webSocket, socketGuid, encoding, Certificate) { AllowCompression = this.AllowOutgoingCompression, AllowEncryption = this.AllowEncryption };
-                    ActiveLinks.Add(link);
+            byte[] socketKey = Convert.FromBase64String(webSocketContext.SecWebSocketKey);
+            Guid socketGuid = new Guid(socketKey);
 
-                    // Send the link guid to the connecting client
-                    await link.SendInternal(socketGuid, ct);
+            NetLinkWebsocket.EncodingType encoding = NetLinkWebsocket.EncodingType.Binary;
 
-                    await link.InternalOnLinkEstablished(ct);
+            bool useTextEncoding = webSocketContext.Headers.AllKeys.Contains("User-Agent");
+            if (useTextEncoding)
+            {
+                encoding = NetLinkWebsocket.EncodingType.Text;
+            }
 
-                    link.CommandHandler = this.CommandHandler;
-                    link.QueryHandler = this.QueryHandler;
-                    LinkEstablished?.Invoke(link);
-
-                    await link.Listen(ct);
-                    ActiveLinks.Remove(link);
-                    LinkTerminated?.Invoke(link);
-                }
-                else
-                {
-                    Trace($"Error: not a websocket request.");
-                    context.Response.Abort();
-                }
+            WebSocket webSocket = webSocketContext.WebSocket;
+            link = new NetLinkWebsocket(webSocket, socketGuid, encoding, Certificate)
+            {
+                AllowCompression = this.AllowOutgoingCompression,
+                AllowEncryption = this.AllowEncryption
             };
-            
-            await Task.Factory.StartNew(() => linkListenTask(), creationOptions: TaskCreationOptions.AttachedToParent);
+            lock (linksGate)
+            {
+                ActiveLinks.Add(link);
+            }
+            linkAdded = true;
+
+            // Send the link guid to the connecting client
+            await link.SendInternal(socketGuid, ct);
+
+            await link.InternalOnLinkEstablished(ct);
+
+            link.CommandHandler = this.CommandHandler;
+            link.QueryHandler = this.QueryHandler;
+            LinkEstablished?.Invoke(link);
+            linkEstablished = true;
+
+            await link.Listen(ct);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            Trace($"Websocket link error: {e.Message}");
+        }
+        finally
+        {
+            if (linkAdded && link != null)
+            {
+                lock (linksGate)
+                {
+                    ActiveLinks.Remove(link);
+                }
+            }
+            if (linkEstablished && link != null)
+            {
+                LinkTerminated?.Invoke(link);
+            }
+            link?.Dispose();
         }
     }
 }

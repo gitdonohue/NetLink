@@ -31,16 +31,19 @@ public sealed partial class NetMessage
 
     internal byte[] SerializeText(INetLink link)
     {
-        //return System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(this));
-
-        var dict = new Dictionary<string, string>();
+        // The browser/python example clients expect "Headers" to be a JSON-encoded string,
+        // while the query metadata are regular JSON properties.
+        var dict = new Dictionary<string, object?>();
         dict.Add("Headers", System.Text.Json.JsonSerializer.Serialize(this.Headers));
         if (Data.Length > 0) dict.TryAdd("Data", Convert.ToBase64String(Data));
-        if (QueryId != Guid.Empty) dict.TryAdd("QueryId", QueryId.ToString());
+        if (QueryId != Guid.Empty)
+        {
+            dict.TryAdd("QueryId", QueryId.ToString());
+            dict.TryAdd("IsQueryResponse", IsQueryResponse);
+        }
+        if (!IsValid) dict.TryAdd("IsValid", false);
         return System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(dict));
     }
-
-    internal record TextPayload(Dictionary<string,string> Headers, string Data, string QueryId, bool IsQueryResponse);
 
     internal static NetMessage DeSerializeText(ArraySegment<byte> data, INetLink link)
     {
@@ -48,13 +51,84 @@ public sealed partial class NetMessage
 
         string txt = System.Text.Encoding.UTF8.GetString(data) ?? string.Empty;
 
-        var payload = System.Text.Json.JsonSerializer.Deserialize<TextPayload>(txt);
-        if (payload == null) throw new InvalidDataException($"Json data malformed: {txt}");
+        System.Text.Json.JsonDocument document;
+        try
+        {
+            document = System.Text.Json.JsonDocument.Parse(txt);
+        }
+        catch (System.Text.Json.JsonException e)
+        {
+            throw new InvalidDataException($"Json data malformed: {txt}", e);
+        }
 
-        if (payload.Headers != null) msg.Headers = payload.Headers;
-        if (payload.Data != null) msg.Data = Convert.FromBase64String(payload.Data);
-        if (payload.QueryId != null) msg.QueryId = Guid.Parse(payload.QueryId);
-        msg.IsQueryResponse = payload.IsQueryResponse;
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object)
+            {
+                throw new InvalidDataException($"Json data malformed: {txt}");
+            }
+
+            // "Headers" may be a JSON-encoded string (NetLink C# server/browser format)
+            // or an inline object (messages sent by the browser/python clients).
+            if (root.TryGetProperty("Headers", out var headersElement))
+            {
+                if (headersElement.ValueKind == System.Text.Json.JsonValueKind.String)
+                {
+                    string? headersJson = headersElement.GetString();
+                    if (!string.IsNullOrEmpty(headersJson))
+                    {
+                        var headers = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(headersJson);
+                        if (headers != null) msg.Headers = headers;
+                    }
+                }
+                else if (headersElement.ValueKind == System.Text.Json.JsonValueKind.Object)
+                {
+                    var headers = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(headersElement.GetRawText());
+                    if (headers != null) msg.Headers = headers;
+                }
+                else if (headersElement.ValueKind != System.Text.Json.JsonValueKind.Null)
+                {
+                    throw new InvalidDataException($"Json data malformed (Headers): {txt}");
+                }
+            }
+
+            if (root.TryGetProperty("Data", out var dataElement))
+            {
+                if (dataElement.ValueKind == System.Text.Json.JsonValueKind.String)
+                {
+                    string? base64 = dataElement.GetString();
+                    if (!string.IsNullOrEmpty(base64)) msg.Data = Convert.FromBase64String(base64);
+                }
+                else if (dataElement.ValueKind != System.Text.Json.JsonValueKind.Null)
+                {
+                    throw new InvalidDataException($"Json data malformed (Data): {txt}");
+                }
+            }
+
+            if (root.TryGetProperty("QueryId", out var queryIdElement) &&
+                queryIdElement.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                string? queryId = queryIdElement.GetString();
+                if (!string.IsNullOrEmpty(queryId)) msg.QueryId = Guid.Parse(queryId);
+            }
+
+            if (root.TryGetProperty("IsQueryResponse", out var isResponseElement))
+            {
+                if (isResponseElement.ValueKind == System.Text.Json.JsonValueKind.True) msg.IsQueryResponse = true;
+                else if (isResponseElement.ValueKind == System.Text.Json.JsonValueKind.False) msg.IsQueryResponse = false;
+                else if (isResponseElement.ValueKind == System.Text.Json.JsonValueKind.String &&
+                         bool.TryParse(isResponseElement.GetString(), out bool parsed)) msg.IsQueryResponse = parsed;
+            }
+
+            if (root.TryGetProperty("IsValid", out var isValidElement))
+            {
+                if (isValidElement.ValueKind == System.Text.Json.JsonValueKind.True) msg.IsValid = true;
+                else if (isValidElement.ValueKind == System.Text.Json.JsonValueKind.False) msg.IsValid = false;
+                else if (isValidElement.ValueKind == System.Text.Json.JsonValueKind.String &&
+                         bool.TryParse(isValidElement.GetString(), out bool parsed)) msg.IsValid = parsed;
+            }
+        }
 
         return msg;
     }
@@ -108,7 +182,7 @@ public sealed partial class NetMessage
         NetLinkSharedBase linkb = (link as NetLinkSharedBase)!;
         RSA ? signingKey = null;
         RSA? encryptionKey = linkb.PublicKeyRsa;
-        ICryptoTransform? encryptorAes = linkb.AesEncoder;
+        byte[]? aesKey = linkb.AesKey;
 
         byte[] baseMessageData = SerializeBinaryBase();
 
@@ -116,7 +190,7 @@ public sealed partial class NetMessage
         if (linkb.AllowCompression) flags |= MessageFlags.Compressed; // TODO: Maybe skip compression below a certain size of message?
         if (signingKey != null) flags |= MessageFlags.Signed;
         
-        if (encryptorAes != null) flags |= MessageFlags.EncryptedAes;
+        if (aesKey != null) flags |= MessageFlags.EncryptedAes;
         else if (encryptionKey != null) flags |= MessageFlags.EncryptedRsa;
 
         // Don't compress below a minimal size
@@ -150,9 +224,10 @@ public sealed partial class NetMessage
         // Encrypt
         byte[] preEncryptedData = postSignedData;
         byte[] postEncryptedData = preEncryptedData;
-        if (flags.HasFlag(MessageFlags.EncryptedAes) && encryptorAes!=null)
+        if (flags.HasFlag(MessageFlags.EncryptedAes) && aesKey != null)
         {
-            postEncryptedData = Utilities.EncryptData(preEncryptedData, encryptorAes);
+            byte[] iv = RandomNumberGenerator.GetBytes(16);
+            postEncryptedData = Utilities.EncryptData(preEncryptedData, aesKey, iv);
         }
         else if (flags.HasFlag(MessageFlags.EncryptedRsa) && encryptionKey!=null)
         {
@@ -176,7 +251,7 @@ public sealed partial class NetMessage
 
         MessageFlags flags = (MessageFlags)data.ElementAt(0);
 
-        ArraySegment<byte> rawData = new ArraySegment<byte>(data.Array!, 1, data.Count - 1);
+        ArraySegment<byte> rawData = new ArraySegment<byte>(data.Array!, data.Offset + 1, data.Count - 1);
 
         try
         {
@@ -185,21 +260,21 @@ public sealed partial class NetMessage
             ArraySegment<byte> decryptedData = encryptedData;
             if (flags.HasFlag(MessageFlags.EncryptedAes))
             {
-                ICryptoTransform? decryptorAes = linkb.AesDecoder;
+                byte[]? aesKey = linkb.AesKey;
 
                 // Give some time for AES key to arrive
                 int maxDelay = 1000; // Roughly 10 seconds
-                while (decryptorAes == null && maxDelay-- > 0)
+                while (aesKey == null && maxDelay-- > 0)
                 {
                     Thread.Sleep(10);
-                    decryptorAes = linkb.AesDecoder;
+                    aesKey = linkb.AesKey;
                 }
 
-                if (decryptorAes == null) 
+                if (aesKey == null) 
                 { 
                     throw new ArgumentException("Message encrypted but no AES key provided."); 
                 }
-                decryptedData = Utilities.DecryptData(encryptedData, decryptorAes);
+                decryptedData = Utilities.DecryptData(encryptedData, aesKey);
             }    
             else if (flags.HasFlag(MessageFlags.EncryptedRsa))
             {
@@ -303,6 +378,20 @@ public abstract class NetLinkSharedBase
     internal string Role => IsClient ? "Client" : "Server";
 
     private Guid? EncryptionRequestGuid;
+    private CancellationTokenSource disconnectedTokenSource = new();
+
+    protected CancellationToken DisconnectedToken => disconnectedTokenSource.Token;
+
+    protected void CancelDisconnectedToken()
+    {
+        try
+        {
+            disconnectedTokenSource.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
 
     internal RSA? PrivateKeyRsa;
     internal RSA? PublicKeyRsa;
@@ -324,6 +413,13 @@ public abstract class NetLinkSharedBase
         foreach (var r in PendingRequests.Values) { r.Release(); }
         PendingRequests.Clear();
 
+        if (disconnectedTokenSource.IsCancellationRequested)
+        {
+            var oldTokenSource = disconnectedTokenSource;
+            disconnectedTokenSource = new CancellationTokenSource();
+            oldTokenSource.Dispose();
+        }
+
         PrivateKeyRsa = null;
         PublicKeyRsa = null;
         //ValidationKey = null;
@@ -341,7 +437,11 @@ public abstract class NetLinkSharedBase
             transportHandlesEncryption = netlink.TransportHandlesEncryption;
         }
 
-        if (AllowEncryption && !transportHandlesEncryption && !IsClient)
+        // Text-mode websockets carry no encryption flags; never negotiate encryption there.
+        bool textOnlyTransport = this is NetLinkWebsocket websocketLink &&
+                                 websocketLink.Encoding == NetLinkWebsocket.EncodingType.Text;
+
+        if (AllowEncryption && !transportHandlesEncryption && !IsClient && !textOnlyTransport)
         {
             // Note: We are assuming that only the server initiates Encryption requests
             try
@@ -370,7 +470,7 @@ public abstract class NetLinkSharedBase
         {
             return await SendMessageImpl(command, ct);
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException)
         {
             return false;
         }
@@ -380,7 +480,13 @@ public abstract class NetLinkSharedBase
 
     protected async Task SendStartEncryption(X509Certificate2? cert, byte[]? aesKey, NetMessage? query, CancellationToken ct)
     {
-        RSA pubKey = cert?.GetRSAPublicKey()!;
+        RSA? pubKey = cert?.GetRSAPublicKey();
+        if (query == null && pubKey == null)
+        {
+            // Never start an encryption handshake without an RSA public key to protect the AES key.
+            Trace($"{Role} No RSA public key provided; skipping encryption handshake.");
+            return;
+        }
 
         NetMessage message = INetLink.CreateQuery("StartEncrypt");
         if (query != null)
@@ -430,6 +536,20 @@ public abstract class NetLinkSharedBase
         {
             if (msg.GetQuery() == "StartEncrypt" && !msg.IsQueryResponse)
             {
+                if (this is NetLinkWebsocket textWebsocket &&
+                    textWebsocket.Encoding == NetLinkWebsocket.EncodingType.Text)
+                {
+                    // Text-mode websockets cannot carry encrypted payloads.
+                    return;
+                }
+
+                if (msg.Data.Length == 0)
+                {
+                    // A client must never respond with an AES key when the server did not provide an RSA key.
+                    Trace($"{Role} Ignoring StartEncrypt request without a server RSA public key.");
+                    return;
+                }
+
                 GetPublicKeyFromMessage(msg);
 
                 // Client choses an AES encrytion key
@@ -468,7 +588,12 @@ public abstract class NetLinkSharedBase
                 int maxTries = 100;
                 while (!PendingRequests.Remove(msg.QueryId, out semaphore))
                 {
-                    if (maxTries-- <= 0) throw new InvalidOperationException($"{Role} Pending request not found.");
+                    if (maxTries-- <= 0)
+                    {
+                        // The query was canceled or timed out before this response arrived.
+                        Trace($"{Role} Discarding response for unknown query: {msg.QueryId}");
+                        return;
+                    }
                     await Task.Delay(1);
                 }
 
@@ -484,11 +609,20 @@ public abstract class NetLinkSharedBase
                     try
                     {
                         var response = await QueryHandler.Invoke(INetLink, msg, ct);
+                        if (response == null)
+                        {
+                            response = INetLink.CreateResponse(msg, false, "Query handler returned no response");
+                        }
                         await SendMessage(response, ct);
                     }
-                    catch (TaskCanceledException)
+                    catch (OperationCanceledException)
                     {
                         Trace($"{Role} Response processing cancelled.");
+                    }
+                    catch (Exception e)
+                    {
+                        Trace($"{Role} Query handler failed: {e.Message}");
+                        await SendMessage(INetLink.CreateResponse(msg, false, "Query handler error"), ct);
                     }
                 }
                 else
@@ -509,7 +643,18 @@ public abstract class NetLinkSharedBase
             }
             else if (CommandHandler != null)
             {
-                await CommandHandler.Invoke(INetLink, msg, ct);
+                try
+                {
+                    await CommandHandler.Invoke(INetLink, msg, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    Trace($"{Role} Command processing cancelled.");
+                }
+                catch (Exception e)
+                {
+                    Trace($"{Role} Command handler failed: {e.Message}");
+                }
             }
         }
 

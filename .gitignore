@@ -1,5 +1,6 @@
-﻿.vs/
+.vs/
 bin/
 obj/
 *.pem
 *.exe
+TestResults/

@@ -45,10 +45,6 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
     private PipeStream? StreamIn { get; set; }
     private PipeStream? StreamOut { get; set; }
 
-
-
-    private readonly CancellationTokenSource streamDisconnectedTokenSource = new();
-
     internal NetLinkNamedPipe(PipeStream inStream, PipeStream outStream, Guid id, X509Certificate2? certificate)
         : base(certificate)
     {
@@ -59,7 +55,14 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
 
     public void Dispose()
     {
+        var streamIn = StreamIn;
+        StreamIn = null;
+        streamIn?.Dispose();
 
+        var streamOut = StreamOut;
+        StreamOut = null;
+        streamOut?.Dispose();
+        CancelDisconnectedToken();
     }
 
     public override string ToString() => Id.ToString();
@@ -72,7 +75,7 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
         {
             var guid_buffer = new byte[16];
 
-            using NamedPipeClientStream primaryPipeClient = new NamedPipeClientStream(ServerName, ServerPipeName, PipeDirection.In);
+            using NamedPipeClientStream primaryPipeClient = new NamedPipeClientStream(ServerName, ServerPipeName, PipeDirection.In, PipeOptions.Asynchronous);
             // Connect to the pipe or wait until the pipe is available.
             Trace($"Client Attempting to connect to primary pipe {ServerPipeName}...");
             while (!ct.IsCancellationRequested)
@@ -93,6 +96,12 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
                 }
             }
 
+            if (ct.IsCancellationRequested)
+            {
+                Trace("connection attempt cancelled.");
+                return;
+            }
+
             Trace("Client Connected to primary pipe.");
 
             int c = await primaryPipeClient.ReadAsync(guid_buffer, ct);
@@ -107,8 +116,8 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
             LinkGuid = linkGuid;
             string linkPipeName = $"{ServerPipeName}:{linkGuid}";
 
-            using NamedPipeClientStream linkPipeClientIn = new NamedPipeClientStream(ServerName, linkPipeName + ":MOSI", PipeDirection.In);
-            using NamedPipeClientStream linkPipeClientOut = new NamedPipeClientStream(ServerName, linkPipeName + ":MISO", PipeDirection.Out);
+            using NamedPipeClientStream linkPipeClientIn = new NamedPipeClientStream(ServerName, linkPipeName + ":MOSI", PipeDirection.In, PipeOptions.Asynchronous);
+            using NamedPipeClientStream linkPipeClientOut = new NamedPipeClientStream(ServerName, linkPipeName + ":MISO", PipeDirection.Out, PipeOptions.Asynchronous);
             try
             {
                 Trace($"Client Attempting to connect to link pipe {linkPipeName + ":MOSI"}...");
@@ -153,41 +162,78 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
             throw new InvalidOperationException("No pipe stream set.");
         }
 
-        while (!ct.IsCancellationRequested && StreamIn.IsConnected)
+        try
         {
-            byte[]? packet;
-            try
+            while (!ct.IsCancellationRequested && StreamIn.IsConnected)
             {
-                //Trace($"{Role} Waiting for ReceivePacket...");
-                packet = await ReceivePacket(StreamIn, ct);
-            }
-            catch (TaskCanceledException)
-            {
-                continue;
-            }
-            catch (EndOfStreamException)
-            {
-                continue;
-            }
+                byte[]? packet;
+                try
+                {
+                    //Trace($"{Role} Waiting for ReceivePacket...");
+                    packet = await ReceivePacket(StreamIn, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (EndOfStreamException)
+                {
+                    break;
+                }
+                catch (IOException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
 
-            if (packet != null && packet.Length > 0)
-            {
-                NetMessage message = NetMessage.InternalDeSerializeBinary(packet, this);    
-                _ = Task.Run(async () => await HandleMessageReception(message, ct));
-            }
-            else
-            {
-                Trace($"{Role} Empty packet received.");
-                await Task.Delay(1000,ct); // to avoid spam
+                if (packet != null && packet.Length > 0)
+                {
+                    NetMessage message;
+                    try
+                    {
+                        message = NetMessage.InternalDeSerializeBinary(packet, this);
+                    }
+                    catch (Exception e)
+                    {
+                        Trace($"{Role} Invalid packet received: {e.Message}");
+                        break;
+                    }
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await HandleMessageReception(message, ct);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        catch (Exception e)
+                        {
+                            Trace($"{Role} Message handling failed: {e.Message}");
+                        }
+                    });
+                }
+                else
+                {
+                    Trace($"{Role} Empty packet received.");
+                    await Task.Delay(1000, ct); // to avoid spam
+                }
             }
         }
-
-        Trace($"{Role} Read task stopped.");
+        finally
+        {
+            CancelDisconnectedToken();
+            Trace($"{Role} Read task stopped.");
+        }
     }
 
     readonly SemaphoreSlim writeLock = new(1);
 
-    private async Task WritePacket(Stream outputStream, ArraySegment<byte> data, CancellationToken ct)
+    private async Task<bool> WritePacket(Stream outputStream, ArraySegment<byte> data, CancellationToken ct)
     {
         //Trace($"{Role} Packet sending ({data.Count})...");
         using (await SemaphoreLock.AcquireLockAsync(writeLock, ct))
@@ -196,14 +242,14 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
             {
                 await outputStream.WriteAsync(BitConverter.GetBytes(data.Count), ct);
                 await outputStream.WriteAsync(data, ct);
+                return true;
             }
-            catch (IOException)
+            catch (Exception e) when (e is IOException || e is ObjectDisposedException)
             {
                 Trace($"{Role} Stream write failed.");
-                return;
+                return false;
             }
         }
-        //Trace($"{Role} Packet sent ({data.Count})");
     }
 
     private async Task<byte[]> ReceivePacket(PipeStream inputStream, CancellationToken ct)
@@ -213,10 +259,15 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
         //Trace($"{Role} Packet waiting for read...");
         byte[] buffer = new byte[4];
 
-        int readLength = await inputStream.ReadAsync(buffer, 0, 4, ct); // <- Cancellation token not honored!
-        if (readLength == 0)
+        int headerOffset = 0;
+        while (headerOffset < 4)
         {
-            throw new EndOfStreamException("Peer disconnected");
+            int readLength = await inputStream.ReadAsync(buffer.AsMemory(headerOffset, 4 - headerOffset), ct);
+            if (readLength == 0)
+            {
+                throw new EndOfStreamException("Peer disconnected");
+            }
+            headerOffset += readLength;
         }
 
         int len = BitConverter.ToInt32(buffer, 0);
@@ -224,14 +275,13 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
         buffer = new byte[len];
         int offset = 0;
         if (len == 0) throw new NotImplementedException();
-        while (!ct.IsCancellationRequested && offset < len)
+        while (offset < len)
         {
-            int readLen = await inputStream.ReadAsync(buffer, offset, len - offset, ct); // <- Cancellation token not honored!
+            int readLen = await inputStream.ReadAsync(buffer.AsMemory(offset, len - offset), ct);
             if (readLen == 0)
             {
                 throw new EndOfStreamException("Peer disconnected");
             }
-            inputStream.Flush();
             ms.Write(buffer, offset, readLen);
             offset += readLen;
         }
@@ -246,13 +296,7 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
     {
         if (StreamOut != null)
         {
-            //using (await SemaphoreLock.AcquireLockAsync(QuerySemaphore, ct))
-            //using (await SemaphoreLock.AcquireLockAsync(sendSemaphore, ct, $"{Role} sendSemaphore"))
-            {
-                await WritePacket(StreamOut, data, ct);
-                //await StreamOut.FlushAsync(ct);
-                return true;
-            }
+            return await WritePacket(StreamOut, data, ct);
         }
         return false;
     }
@@ -275,7 +319,8 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
         Trace($"{Role} Sending query: {query}");
         if (IsConnected)
         {
-            using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(streamDisconnectedTokenSource.Token, ct);
+            CancellationToken disconnectToken = DisconnectedToken;
+            using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(disconnectToken, ct);
             using SemaphoreSlim requestSemaphore = new(0);
             // Register the semaphore BEFORE sending the query
             if (!PendingRequests.TryAdd(query.QueryId, requestSemaphore))
@@ -296,7 +341,8 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
             catch (OperationCanceledException)
             {
                 PendingRequests.TryRemove(query.QueryId, out _); // Clean up
-                return INetLink.CreateResponse(query, false, "Cancelled");
+                bool disconnected = !ct.IsCancellationRequested && disconnectToken.IsCancellationRequested;
+                return INetLink.CreateResponse(query, false, disconnected ? "Disconnected" : "Cancelled");
             }
             catch (InvalidOperationException e)
             {
@@ -323,12 +369,22 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
     public Func<INetLink, NetMessage, CancellationToken, Task>? CommandHandler { get; set; }
     public Func<INetLink, NetMessage, CancellationToken, Task<NetMessage>>? QueryHandler { get; set; }
 
+    private readonly CancellationTokenSource disposeTokenSource = new();
+    private readonly object linksGate = new();
+
     public void Dispose()
     {
+        disposeTokenSource.Cancel();
     }
 
     private HashSet<INetLink> ActiveLinks { get; set; } = new();
-    public IEnumerable<INetLink> GetLinks() => ActiveLinks.ToList(); // Copy so that new links can be created while iterating
+    public IEnumerable<INetLink> GetLinks()
+    {
+        lock (linksGate)
+        {
+            return ActiveLinks.ToList();
+        }
+    }
 
     private NamedPipeServerStream CreatePipeServerStream(string pipeName, PipeDirection direction, 
         int maxNumberOfServerInstances = NamedPipeServerStream.MaxAllowedServerInstances, 
@@ -352,15 +408,21 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
 
     public async Task Run(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, disposeTokenSource.Token);
+        CancellationToken token = linkedCts.Token;
+        while (!token.IsCancellationRequested)
         {
             using var pipeServer = CreatePipeServerStream(PipeName, PipeDirection.Out, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
             Trace($"Server Waiting for client connection on named pipe: {PipeName}...");
             try
             {
-                await pipeServer.WaitForConnectionAsync(ct);
+                await pipeServer.WaitForConnectionAsync(token);
             }
             catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (ObjectDisposedException)
             {
                 return;
             }
@@ -370,53 +432,103 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
             Guid link_guid = Guid.NewGuid();
             string linkPipeName = $"{PipeName}:{link_guid}";
 
-            NamedPipeServerStream linkPipeOutgoing = CreatePipeServerStream(linkPipeName + ":MOSI", PipeDirection.Out);
-            NamedPipeServerStream linkPipeIncomming = CreatePipeServerStream(linkPipeName + ":MISO", PipeDirection.In);
+            NamedPipeServerStream linkPipeOutgoing = CreatePipeServerStream(linkPipeName + ":MOSI", PipeDirection.Out, options: PipeOptions.Asynchronous);
+            NamedPipeServerStream linkPipeIncomming = CreatePipeServerStream(linkPipeName + ":MISO", PipeDirection.In, options: PipeOptions.Asynchronous);
 
-            // Send new link guid to client on primary pipe
-            await pipeServer.WriteAsync(link_guid.ToByteArray(), ct);
-
-            var linkListenTask = async () =>
+            try
             {
-                try
-                {
-                    // Wait for client to connect on new pipe
-                    Trace($"Server Waiting for client connection to link named pipe: {linkPipeName}...");
-                    try
-                    {
-                        await linkPipeOutgoing.WaitForConnectionAsync(ct);
-                        await linkPipeIncomming.WaitForConnectionAsync(ct);
-                    }
-                    catch (IOException)
-                    {
-                        return;
-                    }
-                    Trace("Server received client connection to link pipe.");
+                // Send new link guid to client on primary pipe
+                await pipeServer.WriteAsync(link_guid.ToByteArray(), token);
+            }
+            catch (Exception e) when (e is IOException || e is ObjectDisposedException || e is OperationCanceledException)
+            {
+                Trace($"Server could not initialize client connection: {e.Message}");
+                linkPipeOutgoing.Dispose();
+                linkPipeIncomming.Dispose();
+                if (token.IsCancellationRequested) return;
+                continue;
+            }
 
-                    var link = new NetLinkNamedPipe(linkPipeIncomming, linkPipeOutgoing, link_guid, Certificate) { AllowCompression = this.AllowOutgoingCompression, AllowEncryption = this.AllowEncryption };
-                    ActiveLinks.Add(link);
+            _ = HandleClientAsync(linkPipeOutgoing, linkPipeIncomming, link_guid, linkPipeName, token);
+        }
+    }
 
-                    await link.InternalOnLinkEstablished(ct);
+    private async Task HandleClientAsync(
+        NamedPipeServerStream linkPipeOutgoing,
+        NamedPipeServerStream linkPipeIncomming,
+        Guid linkGuid,
+        string linkPipeName,
+        CancellationToken ct)
+    {
+        NetLinkNamedPipe? link = null;
+        bool linkAdded = false;
+        bool linkEstablished = false;
+        try
+        {
+            // Wait for client to connect on new pipe
+            Trace($"Server Waiting for client connection to link named pipe: {linkPipeName}...");
+            try
+            {
+                await linkPipeOutgoing.WaitForConnectionAsync(ct);
+                await linkPipeIncomming.WaitForConnectionAsync(ct);
+            }
+            catch (IOException)
+            {
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            Trace("Server received client connection to link pipe.");
 
-                    link.CommandHandler = this.CommandHandler;
-                    link.QueryHandler = this.QueryHandler;
-                    LinkEstablished?.Invoke(link);
-
-                    await link.Listen(ct);
-
-                    ActiveLinks.Remove(link);
-                    LinkTerminated?.Invoke(link);
-                }
-                finally
-                {
-                    linkPipeOutgoing.Dispose();
-                    linkPipeIncomming.Dispose();
-                }
-
+            link = new NetLinkNamedPipe(linkPipeIncomming, linkPipeOutgoing, linkGuid, Certificate)
+            {
+                AllowCompression = this.AllowOutgoingCompression,
+                AllowEncryption = this.AllowEncryption
             };
+            lock (linksGate)
+            {
+                ActiveLinks.Add(link);
+            }
+            linkAdded = true;
 
-            //await linkListenTask();    
-            await Task.Factory.StartNew(() => linkListenTask(), creationOptions: TaskCreationOptions.AttachedToParent);
+            await link.InternalOnLinkEstablished(ct);
+
+            link.CommandHandler = this.CommandHandler;
+            link.QueryHandler = this.QueryHandler;
+            LinkEstablished?.Invoke(link);
+            linkEstablished = true;
+
+            await link.Listen(ct);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            Trace($"Named pipe link error: {e.Message}");
+        }
+        finally
+        {
+            if (linkAdded && link != null)
+            {
+                lock (linksGate)
+                {
+                    ActiveLinks.Remove(link);
+                }
+            }
+            if (linkEstablished && link != null)
+            {
+                LinkTerminated?.Invoke(link);
+            }
+            link?.Dispose();
+            linkPipeOutgoing.Dispose();
+            linkPipeIncomming.Dispose();
         }
     }
 }

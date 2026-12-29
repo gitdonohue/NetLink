@@ -158,4 +158,21 @@ To disable encryption, you can set the ```AllowEncryption``` property to false o
 ## Caveat Emptor
 
 This package is meant to be a time-saver, easy to use, client-server library, for IPC or LAN use.  It is not meant as a robust, secure, highly scalable or performant system for a large number of connections.
-It's used in production, but there are currently no unit tests to safeguard from regressions.  If anyone is interested in pursuing the idea of establishing a testing framework for this library, please feel free to contect me.
+
+## Testing
+
+An xUnit test harness lives in `tests/NetLink.Tests`. It exercises the library through its public API:
+
+- **Transport contract tests** run the same command/query/large-payload/cancellation/disconnect scenarios over real TCP sockets, Windows named pipes and WebSockets (binary and text).
+- **`LinkPairHarness`, `TransportServer` and `TransportClient`** manage server/client lifecycles, synchronous listener startup, timeouts and cleanup for integration tests.
+- **Serialization, encryption and utility tests** cover binary/text wire formats, compression, RSA/AES round-trips and malformed input handling.
+- **WebSocket interop tests** drive the text protocol with a raw `ClientWebSocket` in the same format used by the JavaScript/Python example clients.
+- **Additional integration tests** cover multi-client servers, aggregate servers, encryption handshakes, compression settings and failure modes.
+
+Run the tests with:
+
+```
+dotnet test tests/NetLink.Tests/NetLink.Tests.csproj -p:GeneratePackageOnBuild=false
+```
+
+Named-pipe tests run on Windows; on other platforms they are skipped.

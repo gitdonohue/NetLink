@@ -47,6 +47,36 @@ public static partial class Utilities
         return memoryStream.ToArray();
     }
 
+    internal static byte[] EncryptData(ArraySegment<byte> data, byte[] key, byte[] iv)
+    {
+        using Aes aes = Aes.Create();
+        aes.Key = key;
+        aes.IV = iv;
+        using ICryptoTransform encryptor = aes.CreateEncryptor();
+        byte[] ciphertext = EncryptData(data, encryptor);
+        byte[] encrypted = new byte[iv.Length + ciphertext.Length];
+        Buffer.BlockCopy(iv, 0, encrypted, 0, iv.Length);
+        Buffer.BlockCopy(ciphertext, 0, encrypted, iv.Length, ciphertext.Length);
+        return encrypted;
+    }
+
+    internal static byte[] DecryptData(ArraySegment<byte> data, byte[] key)
+    {
+        if (data.Count < 16)
+        {
+            throw new ArgumentException("Encrypted data too short.");
+        }
+
+        byte[] iv = new byte[16];
+        Buffer.BlockCopy(data.Array!, data.Offset, iv, 0, iv.Length);
+        using Aes aes = Aes.Create();
+        aes.Key = key;
+        aes.IV = iv;
+        using ICryptoTransform decryptor = aes.CreateDecryptor();
+        var ciphertext = new ArraySegment<byte>(data.Array!, data.Offset + iv.Length, data.Count - iv.Length);
+        return DecryptData(ciphertext, decryptor);
+    }
+
     internal static byte[] EncryptData(ArraySegment<byte> data, ICryptoTransform encryptor)
     {
         MemoryStream memoryStream = new();
@@ -95,36 +125,48 @@ public static partial class Utilities
     }
 
     private static readonly Dictionary<string, X509Certificate2?> CertificateCache = new();
+    private static readonly object CertificateCacheLock = new();
     public static X509Certificate2? GetCertificate(string certificateName)
     {
-        // Retreive from cache
-        if (CertificateCache.TryGetValue(certificateName, out X509Certificate2? cert)) { return cert; }
-
-        var localStores = new List<StoreLocation>() { StoreLocation.LocalMachine, StoreLocation.CurrentUser };
-        foreach (var storeLocation in localStores)
+        lock (CertificateCacheLock)
         {
-            var certificateStore = new X509Store(storeLocation);
-            certificateStore.Open(OpenFlags.ReadOnly);
-            cert = certificateStore.Certificates.LastOrDefault(x => x.Issuer == certificateName
-                || x.Issuer.Split(',').Any(x => x.Trim() == $"CN={certificateName}"));
-            if (cert != null) break;
-        }
+            // Retreive from cache
+            if (CertificateCache.TryGetValue(certificateName, out X509Certificate2? cert)) { return cert; }
 
-        // Validate private key
-        if (cert != null)
-        {
-            try
+            var localStores = new List<StoreLocation>() { StoreLocation.LocalMachine, StoreLocation.CurrentUser };
+            foreach (var storeLocation in localStores)
             {
-                cert.GetRSAPrivateKey();
+                using var certificateStore = new X509Store(storeLocation);
+                certificateStore.Open(OpenFlags.ReadOnly);
+                cert = certificateStore.Certificates.LastOrDefault(x => x.Issuer == certificateName
+                    || x.Issuer.Split(',').Any(x => x.Trim() == $"CN={certificateName}"));
+                if (cert != null) break;
             }
-            catch (Exception)
-            {
-                throw new ArgumentException($"The certificate does not contain a valid private key (or not running with sufficient priviledges).");
-            }
-        }
 
-        CertificateCache.Add(certificateName, cert);
-        return cert;
+            // Validate private key
+            if (cert != null)
+            {
+                try
+                {
+                    using var privateKey = cert.GetRSAPrivateKey();
+                    if (privateKey == null)
+                    {
+                        throw new ArgumentException($"The certificate does not contain a valid RSA private key (or not running with sufficient priviledges).");
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    throw new ArgumentException($"The certificate does not contain a valid private key (or not running with sufficient priviledges).");
+                }
+            }
+
+            CertificateCache.Add(certificateName, cert);
+            return cert;
+        }
     }
 
     internal static byte[] GenerateAesKey() => Guid.NewGuid().ToByteArray();

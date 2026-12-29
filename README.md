@@ -168,6 +168,33 @@ By default, certificate chains and server hostnames are validated. Applications 
 
 To prevent application traffic from being sent before an encryption handshake completes, `WaitForEncryptionHandshake` is enabled by default on clients and servers. Sends made immediately after `OnConnected`/`LinkEstablished` wait until the handshake finishes and its encryption keys are installed. The wait is bounded by `HandshakeTimeout` (default 10 seconds); if an expected handshake never completes, the link is closed rather than sending plaintext. Set `WaitForEncryptionHandshake = false` to opt out when encryption is disabled and the server will not send a handshake.
 
+### Encryption protocol (V2)
+
+V2 is supported on TCP sockets, named pipes and binary WebSockets. It uses an authenticated ECDH P-256 handshake followed by AES-256-GCM packet encryption.
+
+**Handshake**
+
+1. The server generates a fresh ephemeral ECDH P-256 key pair and a random 32-byte nonce.
+2. It sends its certificate (DER), ephemeral public key, nonce, and whether a client certificate is requested.
+3. The server signs a transcript containing the protocol version, link ID, handshake query ID, certificate bytes, client-certificate request flag, nonce, and ephemeral public key. The signature uses RSA-PSS (SHA-256) or ECDSA (SHA-256), depending on the certificate key type.
+4. The client validates the server certificate and signature, generates its own ephemeral ECDH key pair and nonce, and—if `RequireClientCertificate` is enabled—adds its client certificate and signature over the complete client transcript.
+5. Both sides derive a shared secret using ECDH. HKDF-SHA256 expands it into two separate 256-bit traffic keys: one for client-to-server packets and one for server-to-client packets. No AES key is transmitted over the wire.
+6. If `RequireClientCertificate` is enabled, the server validates the client certificate and signature. Client certificates are optional otherwise.
+
+Certificate validation uses the system chain and server hostname by default, or `TrustedServerCertificate` / `ServerCertificateValidator` on the client and `TrustedClientCertificate` / `ClientCertificateValidator` on the server. `IsAuthenticated` is true after an authenticated encrypted V2 session is established, and `IsVerified` reports whether the peer certificate was validated.
+
+**Record protection**
+
+Each encrypted V2 packet contains:
+
+- A flags byte identifying V2, encryption, and optional compression.
+- An 8-byte monotonically increasing sequence number.
+- An AES-256-GCM ciphertext and 16-byte authentication tag.
+
+The sequence number is part of the authenticated data and the GCM nonce, and each direction uses its own key. Packets with modified flags, ciphertext, tags, or sequence numbers are rejected; replayed, reordered, or legacy packets are rejected once V2 is negotiated. Optional Deflate compression is applied before encryption, with decompression bounded by `NetMessage.MaxMessageSize`.
+
+If `AllowEncryption` is false or no usable server certificate is available, V2 negotiates an unencrypted session instead. Unencrypted V2 packets still use V2 framing and sequence numbers but have no AES-GCM layer; `RequireV2` still rejects legacy peers. For that reason the protocol mode and encryption state are separate: `RequireV2` requires the V2 protocol, while a certificate and `AllowEncryption = true` enable its encryption layer.
+
 ### Ephemeral self-signed certificates (opportunistic encryption)
 
 For local/LAN use where you want encryption without certificate deployment, the server can generate an in-memory self-signed certificate for its lifetime:

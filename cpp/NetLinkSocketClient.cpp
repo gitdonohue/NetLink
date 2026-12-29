@@ -203,21 +203,33 @@ void NetLinkSocketClientImpl::StopConnect()
     m_connectThreadShouldStop = true;
     if (m_connectThread)
     {
-        m_connectThread->join();
+        std::thread* thread = m_connectThread;
         m_connectThread = nullptr;
+        if (thread->get_id() == std::this_thread::get_id())
+        {
+            thread->detach();
+        }
+        else
+        {
+            thread->join();
+        }
+        delete thread;
     }
 }
 
 void NetLinkSocketClientImpl::CloseSocket()
 {
-    if (m_socket != -1)
+    SOCKET socket = m_socket;
+    m_socket = -1;
+    if (socket != -1)
     {
+        // Wake a worker blocked in connect/recv before closing the handle.
+        shutdown(socket, SD_BOTH);
 #ifdef _WIN32
-        closesocket(m_socket);
+        closesocket(socket);
 #else
-        close(m_socket);
+        close(socket);
 #endif
-        m_socket = -1;
     }
     m_bIsConnected = false;
 }
@@ -225,9 +237,11 @@ void NetLinkSocketClientImpl::CloseSocket()
 void NetLinkSocketClientImpl::Disconnect()
 {
     m_bIsConnected = false;
+    m_connectThreadShouldStop = true;
+    m_listenThreadShouldStop = true;
+    CloseSocket();
     StopConnect();
     StopListening();
-    CloseSocket();
 }
 
 bool NetLinkSocketClientImpl::Send(void* buffer, int len)
@@ -300,8 +314,17 @@ void NetLinkSocketClientImpl::StopListening()
     m_listenThreadShouldStop = true;
     if (m_listenThread)
     {
-        m_listenThread->join();
+        std::thread* thread = m_listenThread;
         m_listenThread = nullptr;
+        if (thread->get_id() == std::this_thread::get_id())
+        {
+            thread->detach();
+        }
+        else
+        {
+            thread->join();
+        }
+        delete thread;
     }
 }
 
@@ -367,7 +390,7 @@ void NetLinkSocketClientImpl::HandlePacket(istream& packetstream)
 bool NetLinkSocketClientImpl::SendCommand(const std::string& command)
 {
     NetLinkMessage m;
-    m.data.assign((std::byte*)command.c_str(), (std::byte*)command.c_str() + command.length());
+    m.headers["command"] = command;
     return SendCommand(m);
 }
 
@@ -417,8 +440,9 @@ bool NetLinkSocketClientImpl::InternalSendMessage(const NetLinkMessage& message,
     if (!Send(messageBuffer.data(), static_cast<int>(messageBuffer.size())))
     {
         m_bIsConnected = false;
-        StopListening();
+        m_listenThreadShouldStop = true;
         CloseSocket();
+        StopListening();
         return false;
     }
 

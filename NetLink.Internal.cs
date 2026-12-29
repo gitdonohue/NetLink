@@ -606,23 +606,25 @@ public abstract class NetLinkSharedBase
 
                 if (QueryHandler != null)
                 {
+                    using CancellationTokenSource handlerCts = CancellationTokenSource.CreateLinkedTokenSource(ct, DisconnectedToken);
+                    CancellationToken handlerToken = handlerCts.Token;
                     try
                     {
-                        var response = await QueryHandler.Invoke(INetLink, msg, ct);
+                        var response = await QueryHandler.Invoke(INetLink, msg, handlerToken);
                         if (response == null)
                         {
                             response = INetLink.CreateResponse(msg, false, "Query handler returned no response");
                         }
-                        await SendMessage(response, ct);
+                        await SendMessage(response, handlerToken);
                     }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    catch (OperationCanceledException) when (handlerToken.IsCancellationRequested)
                     {
                         Trace($"{Role} Response processing cancelled.");
                     }
                     catch (Exception e)
                     {
                         Trace($"{Role} Query handler failed: {e.Message}");
-                        await SendMessage(INetLink.CreateResponse(msg, false, "Query handler error"), ct);
+                        await SendMessage(INetLink.CreateResponse(msg, false, "Query handler error"), handlerToken);
                     }
                 }
                 else
@@ -643,9 +645,10 @@ public abstract class NetLinkSharedBase
             }
             else if (CommandHandler != null)
             {
+                using CancellationTokenSource handlerCts = CancellationTokenSource.CreateLinkedTokenSource(ct, DisconnectedToken);
                 try
                 {
-                    await CommandHandler.Invoke(INetLink, msg, ct);
+                    await CommandHandler.Invoke(INetLink, msg, handlerCts.Token);
                 }
                 catch (OperationCanceledException)
                 {

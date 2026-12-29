@@ -363,6 +363,112 @@ public class TransportContractTests
 
     [Theory]
     [MemberData(nameof(TransportData.All), MemberType = typeof(TransportData))]
+    public async Task ServerLinkDisposal_CancelsCommandAndQueryHandlers(TransportKind kind)
+    {
+        var commandEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commandCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queryCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var pair = await LinkPairHarness.StartAsync(kind, new LinkOptions
+        {
+            ServerCommandHandler = async (_, _, ct) =>
+            {
+                commandEntered.TrySetResult();
+                try
+                {
+                    await Task.Delay(System.Threading.Timeout.Infinite, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    commandCancelled.TrySetResult();
+                    throw;
+                }
+            },
+            ServerQueryHandler = async (link, query, ct) =>
+            {
+                queryEntered.TrySetResult();
+                try
+                {
+                    await Task.Delay(System.Threading.Timeout.Infinite, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    queryCancelled.TrySetResult();
+                    throw;
+                }
+                return link.CreateResponse(query, false, "unreachable");
+            }
+        }, Timeout);
+
+        Assert.True(await pair.Client.SendCommand(pair.Client.CreateCommand("work"), CancellationToken.None));
+        var queryTask = pair.Client.SendQuery(pair.Client.CreateQuery("work"), CancellationToken.None);
+        await Task.WhenAll(commandEntered.Task, queryEntered.Task)
+            .WithTimeout(Timeout, "server handlers to start");
+
+        pair.ServerLink.Dispose();
+
+        await Task.WhenAll(commandCancelled.Task, queryCancelled.Task)
+            .WithTimeout(Timeout, "server handlers to be cancelled");
+        var response = await queryTask.WithTimeout(Timeout, "query after server link disposal");
+        Assert.False(response.IsValid);
+    }
+
+    [Theory]
+    [MemberData(nameof(TransportData.All), MemberType = typeof(TransportData))]
+    public async Task ClientLinkDisposal_CancelsCommandAndQueryHandlers(TransportKind kind)
+    {
+        var commandEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commandCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queryCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var pair = await LinkPairHarness.StartAsync(kind, new LinkOptions
+        {
+            ClientCommandHandler = async (_, _, ct) =>
+            {
+                commandEntered.TrySetResult();
+                try
+                {
+                    await Task.Delay(System.Threading.Timeout.Infinite, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    commandCancelled.TrySetResult();
+                    throw;
+                }
+            },
+            ClientQueryHandler = async (link, query, ct) =>
+            {
+                queryEntered.TrySetResult();
+                try
+                {
+                    await Task.Delay(System.Threading.Timeout.Infinite, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    queryCancelled.TrySetResult();
+                    throw;
+                }
+                return link.CreateResponse(query, false, "unreachable");
+            }
+        }, Timeout);
+
+        Assert.True(await pair.ServerLink.SendCommand(pair.ServerLink.CreateCommand("work"), CancellationToken.None));
+        var queryTask = pair.ServerLink.SendQuery(pair.ServerLink.CreateQuery("work"), CancellationToken.None);
+        await Task.WhenAll(commandEntered.Task, queryEntered.Task)
+            .WithTimeout(Timeout, "client handlers to start");
+
+        pair.Client.Dispose();
+
+        await Task.WhenAll(commandCancelled.Task, queryCancelled.Task)
+            .WithTimeout(Timeout, "client handlers to be cancelled");
+        var response = await queryTask.WithTimeout(Timeout, "query after client link disposal");
+        Assert.False(response.IsValid);
+    }
+
+    [Theory]
+    [MemberData(nameof(TransportData.All), MemberType = typeof(TransportData))]
     public async Task ClientDisconnect_RaisesEventsAndRemovesServerLink(TransportKind kind)
     {
         await using var pair = await LinkPairHarness.StartAsync(kind, timeout: Timeout);

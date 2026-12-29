@@ -15,7 +15,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
     public Guid Id => LinkGuid;
 
     public bool IsConnected => NetworkStream?.Socket.Connected ?? false;
-    public bool IsEncrypted => PublicKeyRsa != null;
+    public bool IsEncrypted => AesKey != null || PublicKeyRsa != null;
     public bool IsVerified => false; // TODO
 
 	IReadOnlyDictionary<string, string> INetLink.Properties => Properties;

@@ -21,7 +21,7 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
     public Guid Id => LinkGuid;
 
     public bool IsConnected => StreamIn?.IsConnected ?? false;
-    public bool IsEncrypted => PublicKeyRsa != null;
+    public bool IsEncrypted => AesKey != null || PublicKeyRsa != null;
     public bool IsVerified => false; // TODO
 
 	IReadOnlyDictionary<string, string> INetLink.Properties => Properties;

@@ -137,13 +137,14 @@ public class EncryptionTests
         Assert.Equal("text-mode", response.GetResponse());
     }
 
-    [Fact]
-    public async Task ServerCertificateOnly_EncryptsTrafficWithoutClientCertificate()
+    [Theory]
+    [MemberData(nameof(TransportData.Binary), MemberType = typeof(TransportData))]
+    public async Task ServerCertificateOnly_EncryptsTrafficWithoutClientCertificate(TransportKind kind)
     {
         using var serverCertificate = TestCertificate.Create("NetLinkTestServerOnly");
         var captured = new TaskCompletionSource<NetMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await using var pair = await LinkPairHarness.StartAsync(TransportKind.Socket, new LinkOptions
+        await using var pair = await LinkPairHarness.StartAsync(kind, new LinkOptions
         {
             AllowEncryption = true,
             ServerCertificate = serverCertificate,
@@ -158,6 +159,7 @@ public class EncryptionTests
 
         await pair.WaitForEncryptionAsync(Timeout);
         Assert.True(IsEncrypted(pair.Client));
+        Assert.True(IsEncrypted(pair.ServerLink));
 
         var response = await pair.Client.SendQuery(pair.Client.CreateQuery("encrypted?"), CancellationToken.None)
             .WithTimeout(Timeout, "encrypted query response");

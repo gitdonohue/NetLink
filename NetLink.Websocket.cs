@@ -15,7 +15,7 @@ public sealed class NetLinkWebsocket : NetLinkSharedBase, INetLink
     public Guid Id => LinkGuid;
 
     public bool IsConnected => websocket?.State == WebSocketState.Open;
-    public bool IsEncrypted => PublicKeyRsa != null;
+    public bool IsEncrypted => AesKey != null || PublicKeyRsa != null;
     public bool IsVerified => false; // TODO
 
     public event EventHandler? OnConnected;

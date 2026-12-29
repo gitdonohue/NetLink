@@ -615,7 +615,7 @@ public abstract class NetLinkSharedBase
                         }
                         await SendMessage(response, ct);
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
                         Trace($"{Role} Response processing cancelled.");
                     }

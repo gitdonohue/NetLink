@@ -284,6 +284,39 @@ public class TransportContractTests
 
     [Theory]
     [MemberData(nameof(TransportData.All), MemberType = typeof(TransportData))]
+    public async Task QueryHandlerLocalCancellation_ReturnsInvalidResponse_AndLinkRemainsUsable(TransportKind kind)
+    {
+        await using var pair = await LinkPairHarness.StartAsync(kind, new LinkOptions
+        {
+            ServerQueryHandler = async (link, query, _) =>
+            {
+                if (query.GetQuery() == "handler-cancel")
+                {
+                    using var handlerCts = new CancellationTokenSource();
+                    handlerCts.Cancel();
+                    await Task.Delay(1, handlerCts.Token);
+                }
+                return link.CreateResponse(query, valid: true, "still-alive");
+            }
+        }, Timeout);
+
+        var query = pair.Client.CreateQuery("handler-cancel");
+        var response = await pair.Client.SendQuery(query, CancellationToken.None)
+            .WithTimeout(Timeout, "handler-local cancellation response");
+
+        Assert.False(response.IsValid);
+        Assert.True(response.IsQueryResponse);
+        Assert.Equal(query.QueryId, response.QueryId);
+        Assert.Equal("Query handler error", response.GetResponse());
+
+        var followUp = await pair.Client.SendQuery(pair.Client.CreateQuery("next"), CancellationToken.None)
+            .WithTimeout(Timeout, "follow-up query response");
+        Assert.True(followUp.IsValid);
+        Assert.Equal("still-alive", followUp.GetResponse());
+    }
+
+    [Theory]
+    [MemberData(nameof(TransportData.All), MemberType = typeof(TransportData))]
     public async Task DuplicateQueryId_IsRejectedWhileFirstQueryIsPending(TransportKind kind)
     {
         var handlerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -209,7 +209,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
 
     private readonly SemaphoreSlim writeLock = new(1);
 
-    private async Task<bool> WritePacket(Stream outputStream, ArraySegment<byte> data, CancellationToken ct)
+    internal async Task<bool> WritePacket(Stream outputStream, ArraySegment<byte> data, CancellationToken ct)
     {
         //Trace($"{Role} Packet sending ({data.Count})...");
         using (await SemaphoreLock.AcquireLockAsync(writeLock, ct))
@@ -220,6 +220,14 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
                 await outputStream.WriteAsync(data, ct);
                 Trace($"{Role} Packet sent ({data.Count})");
                 return true;
+            }
+            catch (OperationCanceledException)
+            {
+                // The prefix or payload may have been written partially. The peer cannot
+                // frame subsequent messages safely unless this connection is closed.
+                try { outputStream.Close(); } catch { }
+                CloseStream();
+                throw;
             }
             catch (Exception e) when (e is IOException || e is ObjectDisposedException)
             {

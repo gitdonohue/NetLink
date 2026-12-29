@@ -110,6 +110,48 @@ public class RegressionTests
         bool sent = await pair.Client.SendCommand(pair.Client.CreateCommand("canceled"), cts.Token);
 
         Assert.False(sent);
+        Assert.True(pair.Client.IsConnected);
+    }
+
+    private sealed class CancelBetweenWritesStream : MemoryStream
+    {
+        private readonly CancellationTokenSource cancellation;
+        private int writes;
+
+        public CancelBetweenWritesStream(CancellationTokenSource cancellation)
+        {
+            this.cancellation = cancellation;
+        }
+
+        public bool Closed { get; private set; }
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await base.WriteAsync(buffer, cancellationToken);
+            if (Interlocked.Increment(ref writes) == 1)
+            {
+                cancellation.Cancel();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Closed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    [Fact]
+    public async Task SocketWrite_CancellationBetweenPrefixAndPayload_ClosesStream()
+    {
+        using var link = NewLink();
+        using var cts = new CancellationTokenSource();
+        using var stream = new CancelBetweenWritesStream(cts);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            link.WritePacket(stream, new byte[] { 1, 2, 3 }, cts.Token));
+
+        Assert.True(stream.Closed);
     }
 
     [Theory]

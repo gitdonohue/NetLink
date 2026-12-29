@@ -139,7 +139,7 @@ public sealed class NetLinkNamedPipe : NetLinkSharedBase, INetLink
             Trace("Client Connected to link pipe.");
             StreamIn = linkPipeClientIn;
             StreamOut = linkPipeClientOut;
-            StartRequireV2Watchdog();
+            PrepareClientHandshakeWait();
             _ = Task.Run(() => OnConnected?.Invoke(this, EventArgs.Empty));
 
             await Listen(ct);
@@ -378,6 +378,7 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
     public bool AllowEncryption { get; init; } = true;
     public bool AllowOutgoingCompression { get; init; } = true;
     public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.RequireV2;
+    public bool WaitForEncryptionHandshake { get; init; } = true;
     public bool RequireClientCertificate { get; init; }
     public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get; init; }
     public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get; init; }
@@ -510,6 +511,7 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
                 AllowCompression = this.AllowOutgoingCompression,
                 AllowEncryption = this.AllowEncryption,
                 SecurityMode = this.SecurityMode,
+                WaitForEncryptionHandshake = this.WaitForEncryptionHandshake,
                 RequireClientCertificate = this.RequireClientCertificate,
                 TrustedClientCertificate = this.TrustedClientCertificate,
                 ClientCertificateValidator = this.ClientCertificateValidator,

@@ -35,6 +35,13 @@ public class V2SecurityTests
         Assert.Equal(NetLinkSecurityMode.RequireV2, ((INetLinkServer)pipeServer).SecurityMode);
         Assert.Equal(NetLinkSecurityMode.RequireV2, ((INetLinkServer)webSocketServer).SecurityMode);
         Assert.Equal(NetLinkSecurityMode.RequireV2, ((INetLinkServer)aggregate).SecurityMode);
+        Assert.True(((INetLink)socketClient).WaitForEncryptionHandshake);
+        Assert.True(((INetLink)pipeClient).WaitForEncryptionHandshake);
+        Assert.True(((INetLink)webSocketClient).WaitForEncryptionHandshake);
+        Assert.True(((INetLinkServer)socketServer).WaitForEncryptionHandshake);
+        Assert.True(((INetLinkServer)pipeServer).WaitForEncryptionHandshake);
+        Assert.True(((INetLinkServer)webSocketServer).WaitForEncryptionHandshake);
+        Assert.True(((INetLinkServer)aggregate).WaitForEncryptionHandshake);
     }
 
     [Fact]

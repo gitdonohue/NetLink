@@ -307,7 +307,8 @@ public class RegressionTests
 
         using INetLink client = new NetLinkWebsocket("localhost", port, encoding)
         {
-            SecurityMode = NetLinkSecurityMode.Legacy
+            SecurityMode = NetLinkSecurityMode.Legacy,
+            WaitForEncryptionHandshake = false
         };
         var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnConnected += (_, _) => connected.TrySetResult();
@@ -540,7 +541,8 @@ public class RegressionTests
 
         INetLink client = new NetLinkSocket("127.0.0.1", port)
         {
-            SecurityMode = NetLinkSecurityMode.Legacy
+            SecurityMode = NetLinkSecurityMode.Legacy,
+            WaitForEncryptionHandshake = false
         };
         var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnConnected += (_, _) => connected.TrySetResult();

@@ -53,6 +53,7 @@ public interface INetLink : IDisposable
     public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get; }
 
     public NetLinkSecurityMode SecurityMode { get => NetLinkSecurityMode.RequireV2; set { } }
+    public bool WaitForEncryptionHandshake { get => true; set { } }
     public bool IsAuthenticated => false;
     public int ProtocolVersion => 1;
     public bool IsVerified => false;
@@ -80,6 +81,7 @@ public interface INetLinkServer : IDisposable
     bool AllowOutgoingCompression { init; }
     System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { init; }
     NetLinkSecurityMode SecurityMode { get => NetLinkSecurityMode.RequireV2; init { } }
+    bool WaitForEncryptionHandshake { get => true; init { } }
     bool RequireClientCertificate { get => false; init { } }
     System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get => null; init { } }
     Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get => null; init { } }

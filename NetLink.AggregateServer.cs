@@ -48,6 +48,17 @@ public sealed class NetLinkAggregateServer : INetLinkServer
         }
     }
 
+    private bool waitForEncryptionHandshake = true;
+    public bool WaitForEncryptionHandshake
+    {
+        get => waitForEncryptionHandshake;
+        init
+        {
+            waitForEncryptionHandshake = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(WaitForEncryptionHandshake), value); }
+        }
+    }
+
     private bool requireClientCertificate;
     public bool RequireClientCertificate
     {

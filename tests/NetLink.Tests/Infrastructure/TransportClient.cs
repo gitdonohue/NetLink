@@ -51,6 +51,7 @@ public sealed class TransportClient : IAsyncDisposable
 
         var shared = (NetLinkSharedBase)link;
         shared.SecurityMode = options.ClientSecurityMode ?? options.SecurityMode;
+        shared.WaitForEncryptionHandshake = options.WaitForEncryptionHandshake;
         shared.TrustedServerCertificate = options.TrustedServerCertificate;
         shared.ServerCertificateValidator = options.ServerCertificateValidator;
         shared.HandshakeTimeout = options.HandshakeTimeout ?? TimeSpan.FromSeconds(10);

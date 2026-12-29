@@ -157,6 +157,8 @@ https://certificatetools.com/
 
 To disable encryption, you can set the ```AllowEncryption``` property to false on the server.
 
+To prevent application traffic from being sent before an encryption handshake completes, `WaitForEncryptionHandshake` is enabled by default on clients and servers. Sends made immediately after `OnConnected`/`LinkEstablished` wait until the handshake finishes and its encryption keys are installed. The wait is bounded by `HandshakeTimeout` (default 10 seconds); if an expected handshake never completes, the link is closed rather than sending plaintext. Set `WaitForEncryptionHandshake = false` to opt out when using `Legacy` or `Auto` with an unencrypted server that will not send a handshake.
+
 ### V2 protocol (default)
 
 The V2 protocol is the default. `SecurityMode` controls protocol policy:

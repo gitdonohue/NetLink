@@ -88,6 +88,88 @@ public class EncryptionTests
         Assert.Equal(Encoding.UTF8.GetBytes("pushed-data"), receivedPush.Data);
     }
 
+    [Theory]
+    [MemberData(nameof(TransportData.Binary), MemberType = typeof(TransportData))]
+    public async Task WaitForEncryptionHandshake_ImmediateClientQuery_IsEncrypted(TransportKind kind)
+    {
+        using var serverCertificate = TestCertificate.Create("NetLinkWaitClientServer");
+        using var clientCertificate = TestCertificate.Create("NetLinkWaitClientClient");
+        var received = new TaskCompletionSource<NetMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var pair = await LinkPairHarness.StartAsync(kind, new LinkOptions
+        {
+            AllowEncryption = true,
+            WaitForEncryptionHandshake = true,
+            ServerCertificate = serverCertificate,
+            ClientCertificate = clientCertificate,
+            ServerQueryHandler = (link, query, _) =>
+            {
+                received.TrySetResult(query);
+                return Task.FromResult(link.CreateResponse(query, true, "waited"));
+            }
+        }, Timeout);
+
+        // Sent immediately after connection events, before the legacy handshake has necessarily completed.
+        var response = await pair.Client.SendQuery(pair.Client.CreateQuery("early"), CancellationToken.None)
+            .WithTimeout(Timeout, "early encrypted query response");
+        var query = await received.Task.WithTimeout(Timeout, "early encrypted query reception");
+
+        Assert.True(query.IsEncrypted);
+        Assert.True(response.IsEncrypted);
+        Assert.True(response.IsValid);
+        Assert.Equal("waited", response.GetResponse());
+    }
+
+    [Theory]
+    [MemberData(nameof(TransportData.Binary), MemberType = typeof(TransportData))]
+    public async Task WaitForEncryptionHandshake_ImmediateServerQuery_IsEncrypted(TransportKind kind)
+    {
+        using var serverCertificate = TestCertificate.Create("NetLinkWaitServerServer");
+        using var clientCertificate = TestCertificate.Create("NetLinkWaitServerClient");
+        var received = new TaskCompletionSource<NetMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var pair = await LinkPairHarness.StartAsync(kind, new LinkOptions
+        {
+            AllowEncryption = true,
+            WaitForEncryptionHandshake = true,
+            ServerCertificate = serverCertificate,
+            ClientCertificate = clientCertificate,
+            ClientQueryHandler = (link, query, _) =>
+            {
+                received.TrySetResult(query);
+                return Task.FromResult(link.CreateResponse(query, true, "server-waited"));
+            }
+        }, Timeout);
+
+        // Sent from the server before the client's legacy handshake response has been processed.
+        var response = await pair.ServerLink.SendQuery(pair.ServerLink.CreateQuery("early-server"), CancellationToken.None)
+            .WithTimeout(Timeout, "early encrypted server query response");
+        var query = await received.Task.WithTimeout(Timeout, "early encrypted server query reception");
+
+        Assert.True(query.IsEncrypted);
+        Assert.True(response.IsEncrypted);
+        Assert.True(response.IsValid);
+        Assert.Equal("server-waited", response.GetResponse());
+    }
+
+    [Fact]
+    public async Task WaitForEncryptionHandshake_MissingHandshake_FailsClosed()
+    {
+        await using var pair = await LinkPairHarness.StartAsync(TransportKind.Socket, new LinkOptions
+        {
+            AllowEncryption = false,
+            WaitForEncryptionHandshake = true,
+            HandshakeTimeout = TimeSpan.FromMilliseconds(500)
+        }, Timeout);
+
+        var response = await pair.Client.SendQuery(pair.Client.CreateQuery("no-handshake"), CancellationToken.None)
+            .WithTimeout(Timeout, "query without expected handshake");
+
+        Assert.False(response.IsValid);
+        Assert.False(response.IsEncrypted);
+        Assert.Equal("Disconnected", response.GetResponse());
+    }
+
     [Fact]
     public async Task ServerWithEcdsaCertificate_DoesNotSendAesKeyInPlaintext()
     {

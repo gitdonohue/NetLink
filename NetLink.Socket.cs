@@ -118,7 +118,7 @@ public sealed class NetLinkSocket : NetLinkSharedBase, INetLink
             var clientStream = new NetworkStream(clientSocket, ownsSocket: true);
 
             NetworkStream = clientStream;
-            StartRequireV2Watchdog();
+            PrepareClientHandshakeWait();
 
             try
             {
@@ -381,6 +381,7 @@ public sealed class NetLinkSocketServer : INetLinkServer
     public bool AllowEncryption { get; init; } = true;
     public bool AllowOutgoingCompression { get; init; } = true;
     public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.RequireV2;
+    public bool WaitForEncryptionHandshake { get; init; } = true;
     public bool RequireClientCertificate { get; init; }
     public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get; init; }
     public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get; init; }
@@ -521,6 +522,7 @@ public sealed class NetLinkSocketServer : INetLinkServer
                 AllowCompression = this.AllowOutgoingCompression,
                 AllowEncryption = this.AllowEncryption,
                 SecurityMode = this.SecurityMode,
+                WaitForEncryptionHandshake = this.WaitForEncryptionHandshake,
                 RequireClientCertificate = this.RequireClientCertificate,
                 TrustedClientCertificate = this.TrustedClientCertificate,
                 ClientCertificateValidator = this.ClientCertificateValidator,

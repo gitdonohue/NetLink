@@ -558,6 +558,7 @@ public abstract class NetLinkSharedBase
     internal int MaxWireMessageSize => (int)Math.Min(int.MaxValue, (long)MaxIncomingMessageSize + 128);
 
     public NetLinkSecurityMode SecurityMode { get; set; } = NetLinkSecurityMode.RequireV2;
+    public bool WaitForEncryptionHandshake { get; set; } = true;
     public X509Certificate2? TrustedServerCertificate { get; set; }
     public Func<X509Certificate2, bool>? ServerCertificateValidator { get; set; }
     public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(10);
@@ -575,6 +576,9 @@ public abstract class NetLinkSharedBase
     private CancellationTokenSource disconnectedTokenSource = new();
     private CancellationTokenSource handshakeTimeoutTokenSource = new();
     private TaskCompletionSource<bool> handshakeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool handshakeCompleted;
+    private bool handshakeExpected;
+    private int handshakeWatchdogStarted;
     private bool v2Authenticated;
     private bool peerVerified;
     private long v2SendSequence;
@@ -598,6 +602,8 @@ public abstract class NetLinkSharedBase
 
     protected void CancelDisconnectedToken()
     {
+        Volatile.Write(ref handshakeCompleted, false);
+        Volatile.Write(ref handshakeExpected, false);
         handshakeCompletion.TrySetResult(false);
         try
         {
@@ -622,9 +628,20 @@ public abstract class NetLinkSharedBase
         (this as IDisposable)?.Dispose();
     }
 
-    internal void StartRequireV2Watchdog()
+    internal void PrepareClientHandshakeWait()
     {
-        if (SecurityMode != NetLinkSecurityMode.RequireV2 || IsAuthenticated) return;
+        if (WaitForEncryptionHandshake || SecurityMode == NetLinkSecurityMode.RequireV2)
+        {
+            Volatile.Write(ref handshakeExpected, true);
+        }
+        StartHandshakeWatchdog();
+    }
+
+    internal void StartHandshakeWatchdog()
+    {
+        if (!Volatile.Read(ref handshakeExpected) || Volatile.Read(ref handshakeCompleted)) return;
+        if (SecurityMode != NetLinkSecurityMode.RequireV2 && !WaitForEncryptionHandshake) return;
+        if (Interlocked.Exchange(ref handshakeWatchdogStarted, 1) != 0) return;
 
         CancellationToken token;
         try
@@ -648,9 +665,9 @@ public abstract class NetLinkSharedBase
                 return;
             }
 
-            if (!IsAuthenticated)
+            if (!Volatile.Read(ref handshakeCompleted))
             {
-                Trace($"{Role} V2 authentication timed out.");
+                Trace($"{Role} Handshake timed out.");
                 AbortLink();
             }
         });
@@ -659,7 +676,11 @@ public abstract class NetLinkSharedBase
     protected async Task<bool> WaitForSendReadyAsync(CancellationToken ct)
     {
         if (!INetLink.IsConnected) return false;
-        if (SecurityMode != NetLinkSecurityMode.RequireV2 || V2SessionEstablished) return true;
+        bool needsWait = (SecurityMode == NetLinkSecurityMode.RequireV2 && !V2SessionEstablished) ||
+                         (WaitForEncryptionHandshake &&
+                          Volatile.Read(ref handshakeExpected) &&
+                          !Volatile.Read(ref handshakeCompleted));
+        if (!needsWait) return true;
 
         using CancellationTokenSource linkedCts =
             CancellationTokenSource.CreateLinkedTokenSource(ct, DisconnectedToken);
@@ -671,7 +692,7 @@ public abstract class NetLinkSharedBase
         {
             return false;
         }
-        return V2SessionEstablished;
+        return Volatile.Read(ref handshakeCompleted);
     }
 
     internal void InstallV2Session(byte[] sendKey, byte[] receiveKey, bool peerVerified)
@@ -705,8 +726,14 @@ public abstract class NetLinkSharedBase
         CompleteV2Handshake();
     }
 
+    internal void CompleteLegacyHandshake()
+    {
+        CompleteV2Handshake();
+    }
+
     private void CompleteV2Handshake()
     {
+        Volatile.Write(ref handshakeCompleted, true);
         try
         {
             handshakeTimeoutTokenSource.Cancel();
@@ -791,6 +818,9 @@ public abstract class NetLinkSharedBase
         handshakeTimeoutTokenSource = new CancellationTokenSource();
         handshakeCompletion.TrySetResult(false);
         handshakeCompletion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref handshakeCompleted, false);
+        Volatile.Write(ref handshakeExpected, false);
+        Interlocked.Exchange(ref handshakeWatchdogStarted, 0);
 
         PrivateKeyRsa = null;
         PublicKeyRsa = null;
@@ -820,11 +850,6 @@ public abstract class NetLinkSharedBase
             Trace($"{Role} RequireV2 is not available for this transport.");
             AbortLink();
             return;
-        }
-
-        if (SecurityMode == NetLinkSecurityMode.RequireV2)
-        {
-            StartRequireV2Watchdog();
         }
 
         if (!transportHandlesEncryption && !IsClient && !textOnlyTransport)
@@ -875,6 +900,8 @@ public abstract class NetLinkSharedBase
                 }
             }
         }
+
+        StartHandshakeWatchdog();
     }
 
     internal bool SendingHandshake;
@@ -1108,6 +1135,7 @@ public abstract class NetLinkSharedBase
         if (query == null)
         {
             EncryptionRequestGuid = message.QueryId;
+            Volatile.Write(ref handshakeExpected, true);
         }
         bool sent = await SendHandshakeMessage(message, ct);
         if (ct.IsCancellationRequested) return false;
@@ -1452,6 +1480,7 @@ public abstract class NetLinkSharedBase
                 await SendStartEncryption(clientCertificate, aesKey, msg, ct);
                 Trace($"{Role} AES key set: {Convert.ToBase64String(aesKey)}");
                 AesKey = aesKey;
+                CompleteLegacyHandshake();
             }
             else if (msg.QueryId == EncryptionRequestGuid)
             {
@@ -1482,6 +1511,7 @@ public abstract class NetLinkSharedBase
                     byte[] aesKey = Convert.FromBase64String(aesKeyStr);
                     Trace($"{Role} AES key set: {Convert.ToBase64String(aesKey)}");
                     AesKey = aesKey;
+                    CompleteLegacyHandshake();
                 }
                 EncryptionRequestGuid = null;
             }

@@ -13,6 +13,7 @@ public sealed class LinkOptions
     public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.Legacy;
     public NetLinkSecurityMode? ServerSecurityMode { get; init; }
     public NetLinkSecurityMode? ClientSecurityMode { get; init; }
+    public bool WaitForEncryptionHandshake { get; init; }
     public bool RequireClientCertificate { get; init; }
     public TimeSpan? HandshakeTimeout { get; init; }
 

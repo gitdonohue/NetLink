@@ -4,14 +4,11 @@ using Xunit;
 namespace NetLink.Tests;
 
 /// <summary>
-/// Reproductions for confirmed issues that require a protocol or lifecycle redesign
-/// and are intentionally skipped so the regular suite stays green.
+/// Regression coverage for immediate traffic during the legacy encryption handshake.
 /// </summary>
 public class KnownIssueTests
 {
-    [Fact(Skip = "Known issue: traffic sent immediately after connect can bypass the encryption handshake because " +
-                 "the client fires OnConnected before the server's StartEncrypt query is processed, and the server " +
-                 "fires LinkEstablished before the client's encrypted handshake response arrives.")]
+    [Fact]
     public async Task Encryption_ImmediateQueryAfterConnect_IsEncrypted()
     {
         using var serverCert = TestCertificate.Create("NetLinkRaceServer");
@@ -21,6 +18,7 @@ public class KnownIssueTests
         await using var pair = await LinkPairHarness.StartAsync(TransportKind.Socket, new LinkOptions
         {
             AllowEncryption = true,
+            WaitForEncryptionHandshake = true,
             ServerCertificate = serverCert,
             ClientCertificate = clientCert,
             ServerQueryHandler = (link, query, _) =>

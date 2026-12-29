@@ -59,6 +59,17 @@ public sealed class NetLinkAggregateServer : INetLinkServer
         }
     }
 
+    private bool useEphemeralSelfSignedCertificate;
+    public bool UseEphemeralSelfSignedCertificate
+    {
+        get => useEphemeralSelfSignedCertificate;
+        init
+        {
+            useEphemeralSelfSignedCertificate = value;
+            foreach (var server in Servers) { SetServerSetting(server, nameof(UseEphemeralSelfSignedCertificate), value); }
+        }
+    }
+
     private bool requireClientCertificate;
     public bool RequireClientCertificate
     {

@@ -88,6 +88,7 @@ public class AggregateServerTests
         {
             SecurityMode = NetLinkSecurityMode.RequireV2,
             WaitForEncryptionHandshake = true,
+            UseEphemeralSelfSignedCertificate = true,
             RequireClientCertificate = true,
             TrustedClientCertificate = certificate,
             ClientCertificateValidator = validator,
@@ -99,6 +100,7 @@ public class AggregateServerTests
             Assert.Equal(NetLinkSecurityMode.RequireV2,
                 server.GetType().GetProperty(nameof(NetLinkAggregateServer.SecurityMode))!.GetValue(server));
             Assert.True((bool)server.GetType().GetProperty(nameof(NetLinkAggregateServer.WaitForEncryptionHandshake))!.GetValue(server)!);
+            Assert.True((bool)server.GetType().GetProperty(nameof(NetLinkAggregateServer.UseEphemeralSelfSignedCertificate))!.GetValue(server)!);
             Assert.True((bool)server.GetType().GetProperty(nameof(NetLinkAggregateServer.RequireClientCertificate))!.GetValue(server)!);
             Assert.Same(certificate,
                 server.GetType().GetProperty(nameof(NetLinkAggregateServer.TrustedClientCertificate))!.GetValue(server));

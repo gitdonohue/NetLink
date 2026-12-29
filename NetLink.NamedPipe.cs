@@ -379,6 +379,7 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
     public bool AllowOutgoingCompression { get; init; } = true;
     public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.RequireV2;
     public bool WaitForEncryptionHandshake { get; init; } = true;
+    public bool UseEphemeralSelfSignedCertificate { get; init; }
     public bool RequireClientCertificate { get; init; }
     public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get; init; }
     public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get; init; }
@@ -391,6 +392,15 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
 
     private readonly CancellationTokenSource disposeTokenSource = new();
     private readonly object linksGate = new();
+    private readonly object certificateGate = new();
+    private X509Certificate2? ephemeralCertificate;
+
+    private X509Certificate2? ResolveCertificate() => Utilities.ResolveServerCertificate(
+        Certificate,
+        UseEphemeralSelfSignedCertificate,
+        ref ephemeralCertificate,
+        certificateGate,
+        serverName: null);
 
     public void Dispose()
     {
@@ -506,7 +516,7 @@ public sealed class NetLinkNamedPipeServer : INetLinkServer
             }
             Trace("Server received client connection to link pipe.");
 
-            link = new NetLinkNamedPipe(linkPipeIncomming, linkPipeOutgoing, linkGuid, Certificate)
+            link = new NetLinkNamedPipe(linkPipeIncomming, linkPipeOutgoing, linkGuid, ResolveCertificate())
             {
                 AllowCompression = this.AllowOutgoingCompression,
                 AllowEncryption = this.AllowEncryption,

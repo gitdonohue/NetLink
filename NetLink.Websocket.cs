@@ -413,6 +413,7 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
     public bool AllowOutgoingCompression { get; init; } = true;
     public NetLinkSecurityMode SecurityMode { get; init; } = NetLinkSecurityMode.RequireV2;
     public bool WaitForEncryptionHandshake { get; init; } = true;
+    public bool UseEphemeralSelfSignedCertificate { get; init; }
     public bool RequireClientCertificate { get; init; }
     public System.Security.Cryptography.X509Certificates.X509Certificate2? TrustedClientCertificate { get; init; }
     public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ClientCertificateValidator { get; init; }
@@ -429,7 +430,16 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
     private readonly CancellationTokenSource disposeTokenSource = new();
     private readonly object listenerGate = new();
     private readonly object linksGate = new();
+    private readonly object certificateGate = new();
+    private X509Certificate2? ephemeralCertificate;
     private HttpListener? httpListener;
+
+    private X509Certificate2? ResolveCertificate() => Utilities.ResolveServerCertificate(
+        Certificate,
+        UseEphemeralSelfSignedCertificate,
+        ref ephemeralCertificate,
+        certificateGate,
+        ServerName);
     private HashSet<INetLink> ActiveLinks { get; set; } = new();
     public IEnumerable<INetLink> GetLinks()
     {
@@ -549,7 +559,7 @@ public sealed class NetLinkWebsocketServer : INetLinkServer
             }
 
             WebSocket webSocket = webSocketContext.WebSocket;
-            link = new NetLinkWebsocket(webSocket, socketGuid, encoding, Certificate)
+            link = new NetLinkWebsocket(webSocket, socketGuid, encoding, ResolveCertificate())
             {
                 AllowCompression = this.AllowOutgoingCompression,
                 AllowEncryption = this.AllowEncryption,

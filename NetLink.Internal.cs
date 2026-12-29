@@ -559,6 +559,7 @@ public abstract class NetLinkSharedBase
 
     public NetLinkSecurityMode SecurityMode { get; set; } = NetLinkSecurityMode.RequireV2;
     public bool WaitForEncryptionHandshake { get; set; } = true;
+    public bool AcceptAnyServerCertificate { get; set; }
     public X509Certificate2? TrustedServerCertificate { get; set; }
     public Func<X509Certificate2, bool>? ServerCertificateValidator { get; set; }
     public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(10);
@@ -1183,7 +1184,8 @@ public abstract class NetLinkSharedBase
                     TrustedServerCertificate,
                     ServerCertificateValidator,
                     ExpectedServerName,
-                    validateHostname: true))
+                    validateHostname: true,
+                    acceptAnyUntrusted: AcceptAnyServerCertificate))
             {
                 Trace($"{Role} Server certificate validation failed.");
                 AbortLink();

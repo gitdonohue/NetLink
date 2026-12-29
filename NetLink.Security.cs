@@ -77,7 +77,8 @@ public static partial class Utilities
         X509Certificate2? pinnedCertificate,
         Func<X509Certificate2, bool>? validator,
         string? hostname,
-        bool validateHostname)
+        bool validateHostname,
+        bool acceptAnyUntrusted = false)
     {
         if (pinnedCertificate != null)
         {
@@ -98,6 +99,11 @@ public static partial class Utilities
             }
         }
 
+        if (acceptAnyUntrusted)
+        {
+            return true;
+        }
+
         try
         {
             using X509Chain chain = new();
@@ -116,6 +122,64 @@ public static partial class Utilities
         }
 
         return MatchesHostname(certificate, hostname);
+    }
+
+    internal static X509Certificate2 CreateEphemeralSelfSignedCertificate(string? serverName)
+    {
+        using RSA rsa = RSA.Create(2048);
+        CertificateRequest request = new(
+            "CN=NetLinkEphemeralServer",
+            rsa,
+            HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment,
+            critical: false));
+
+        SubjectAlternativeNameBuilder san = new();
+        san.AddDnsName("localhost");
+        string machineName = Dns.GetHostName();
+        if (!string.IsNullOrWhiteSpace(machineName)) san.AddDnsName(machineName);
+        if (!string.IsNullOrWhiteSpace(serverName) && serverName != "auto" && serverName != ".")
+        {
+            if (IPAddress.TryParse(serverName, out IPAddress? ip))
+            {
+                san.AddIpAddress(ip);
+            }
+            else
+            {
+                try { san.AddDnsName(serverName); }
+                catch (ArgumentException) { }
+            }
+        }
+        san.AddIpAddress(IPAddress.Loopback);
+        request.CertificateExtensions.Add(san.Build());
+
+        using X509Certificate2 ephemeral = request.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddMinutes(-5),
+            DateTimeOffset.UtcNow.AddYears(1));
+        byte[] pfx = ephemeral.Export(X509ContentType.Pfx);
+        return X509CertificateLoader.LoadPkcs12(
+            pfx,
+            password: null,
+            X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+    }
+
+    internal static X509Certificate2? ResolveServerCertificate(
+        X509Certificate2? configuredCertificate,
+        bool useEphemeralSelfSignedCertificate,
+        ref X509Certificate2? ephemeralCache,
+        object gate,
+        string? serverName)
+    {
+        if (configuredCertificate != null) return configuredCertificate;
+        if (!useEphemeralSelfSignedCertificate) return null;
+        lock (gate)
+        {
+            ephemeralCache ??= CreateEphemeralSelfSignedCertificate(serverName);
+            return ephemeralCache;
+        }
     }
 
     private static bool MatchesHostname(X509Certificate2 certificate, string hostname)

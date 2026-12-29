@@ -99,6 +99,74 @@ public class V2SecurityTests
 
     [Theory]
     [MemberData(nameof(TransportData.Binary), MemberType = typeof(TransportData))]
+    public async Task V2_EphemeralSelfSignedCertificate_EncryptsWithExplicitAcceptance(TransportKind kind)
+    {
+        await using var pair = await LinkPairHarness.StartAsync(kind, new LinkOptions
+        {
+            AllowEncryption = true,
+            SecurityMode = NetLinkSecurityMode.RequireV2,
+            UseEphemeralSelfSignedCertificate = true,
+            AcceptAnyServerCertificate = true,
+            ServerQueryHandler = (link, query, _) =>
+                Task.FromResult(link.CreateResponse(query, true, "ephemeral-v2"))
+        }, Timeout);
+
+        await pair.WaitForAuthenticationAsync(Timeout);
+        Assert.True(pair.Client.IsAuthenticated);
+        Assert.True(pair.ServerLink.IsAuthenticated);
+        Assert.True(pair.Client.IsVerified);
+        Assert.True(IsEncrypted(pair.Client));
+        Assert.True(IsEncrypted(pair.ServerLink));
+
+        var response = await pair.Client.SendQuery(pair.Client.CreateQuery("ephemeral"), CancellationToken.None)
+            .WithTimeout(Timeout, "ephemeral certificate query");
+        Assert.True(response.IsValid);
+        Assert.True(response.IsEncrypted);
+        Assert.True(response.IsVerified);
+        Assert.Equal("ephemeral-v2", response.GetResponse());
+    }
+
+    [Fact]
+    public async Task V2_EphemeralSelfSignedCertificate_IsRejectedWithoutExplicitAcceptance()
+    {
+        await using var pair = await LinkPairHarness.StartAsync(TransportKind.Socket, new LinkOptions
+        {
+            AllowEncryption = true,
+            SecurityMode = NetLinkSecurityMode.RequireV2,
+            UseEphemeralSelfSignedCertificate = true,
+            AcceptAnyServerCertificate = false,
+            HandshakeTimeout = TimeSpan.FromSeconds(2)
+        }, Timeout);
+
+        await pair.ClientHost.Disconnected.WithTimeout(Timeout, "client to reject untrusted ephemeral certificate");
+        Assert.False(pair.Client.IsAuthenticated);
+        Assert.False(pair.ServerLink.IsAuthenticated);
+    }
+
+    [Fact]
+    public async Task V2_ConfiguredCertificate_TakesPrecedenceOverEphemeralOption()
+    {
+        using var certificate = TestCertificate.Create("NetLinkConfiguredPrecedence");
+        await using var pair = await LinkPairHarness.StartAsync(TransportKind.Socket, new LinkOptions
+        {
+            AllowEncryption = true,
+            SecurityMode = NetLinkSecurityMode.RequireV2,
+            ServerCertificate = certificate,
+            UseEphemeralSelfSignedCertificate = true,
+            TrustedServerCertificate = certificate,
+            ServerQueryHandler = (link, query, _) =>
+                Task.FromResult(link.CreateResponse(query, true, "configured"))
+        }, Timeout);
+
+        await pair.WaitForAuthenticationAsync(Timeout);
+        var response = await pair.Client.SendQuery(pair.Client.CreateQuery("configured"), CancellationToken.None)
+            .WithTimeout(Timeout, "configured certificate query");
+        Assert.True(response.IsValid);
+        Assert.Equal("configured", response.GetResponse());
+    }
+
+    [Theory]
+    [MemberData(nameof(TransportData.Binary), MemberType = typeof(TransportData))]
     public async Task V2_RequireV2WithoutEncryption_UsesUnencryptedV2Links(TransportKind kind)
     {
         using var certificate = TestCertificate.Create("NetLinkV2Plaintext");

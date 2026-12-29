@@ -14,6 +14,8 @@ public sealed class LinkOptions
     public NetLinkSecurityMode? ServerSecurityMode { get; init; }
     public NetLinkSecurityMode? ClientSecurityMode { get; init; }
     public bool WaitForEncryptionHandshake { get; init; }
+    public bool UseEphemeralSelfSignedCertificate { get; init; }
+    public bool AcceptAnyServerCertificate { get; init; }
     public bool RequireClientCertificate { get; init; }
     public TimeSpan? HandshakeTimeout { get; init; }
 

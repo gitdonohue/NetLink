@@ -186,6 +186,26 @@ When encryption is disabled (`AllowEncryption = false`) or no usable server cert
 
 By default, peer certificates are validated against the system certificate chain and server hostname. Applications can instead set `TrustedServerCertificate` (exact certificate pin) or `ServerCertificateValidator`. For mutual authentication, set `RequireClientCertificate = true` on the server and configure `TrustedClientCertificate` or `ClientCertificateValidator`; configure the client certificate on the client link as before. Mutual client-certificate authentication requires an encrypted V2 handshake.
 
+#### Ephemeral self-signed certificates (opportunistic encryption)
+
+For local/LAN use where you want encryption without certificate deployment, the server can generate an in-memory self-signed certificate for its lifetime:
+```
+var server = new NetLinkSocketServer(port: 4444, server: "127.0.0.1")
+{
+    UseEphemeralSelfSignedCertificate = true
+};
+```
+The generated certificate is reused for the lifetime of that server instance. If `Certificate` is also configured, the configured certificate takes precedence.
+
+The client must explicitly accept the untrusted certificate, either with `AcceptAnyServerCertificate = true` or a custom `ServerCertificateValidator`:
+```
+INetLink client = new NetLinkSocket("127.0.0.1", 4444)
+{
+    AcceptAnyServerCertificate = true
+};
+```
+**Security tradeoff:** This provides opportunistic encryption. Passive eavesdroppers cannot read application traffic, and V2 packet tampering or replay without the session keys is rejected. However, the client performs **no server identity authentication**; an active man-in-the-middle can substitute its own certificate, establish separate sessions, and read or modify traffic. Because an ephemeral certificate changes when the server restarts, it cannot be pinned across restarts. Leave `AcceptAnyServerCertificate` false (the default) and use a system-trusted certificate, explicit pin, or certificate validation callback when server identity matters.
+
 `Auto` preserves interoperability with older peers but cannot prevent downgrade attacks when a legacy fallback is allowed. Use `RequireV2` on both ends to require V2 framing; use it together with an encryption certificate and trust configuration when authenticated encryption is mandatory. Text-mode WebSockets do not support V2. V2 is implemented in the C# library; the bundled JavaScript, Python and C++ example clients remain V1 and require the server to use `Legacy` or `Auto` (they are rejected by `RequireV2`).
 
 For V2 links, `ProtocolVersion == 2`; `IsAuthenticated` is true only for certificate-authenticated encrypted V2 sessions, while `IsVerified` reports whether the peer's certificate was authenticated. Encrypted V2 packets report `IsEncrypted` and `IsVerified`; unencrypted V2 packets report both as false with `ProtocolVersion == 2`.
